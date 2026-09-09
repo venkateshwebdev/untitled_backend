@@ -1,6 +1,7 @@
 import express from "express"
 import cors from "cors"
 import { authenticate } from "./middleware/auth.js"
+import { projectAccess } from "./middleware/projectAccess.js"
 import { errorHandler } from "./middleware/errorHandler.js"
 import apiRoutes from "./routes/index.js"
 
@@ -53,7 +54,7 @@ app.get("/health", (_req, res) => {
   res.json({ status: "ok", timestamp: new Date().toISOString() })
 })
 
-app.use("/api/v1", authenticate, apiRoutes)
+app.use("/api/v1", authenticate, projectAccess, apiRoutes)
 
 app.use((_req, res) => {
   res.status(404).json({ error: "Route not found" })

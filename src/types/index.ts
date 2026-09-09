@@ -10,7 +10,7 @@ export interface ProjectMember {
   name: string
   email: string
   avatar: string | null
-  role: "owner" | "admin" | "member" | "viewer"
+  role: "owner" | "admin" | "member" | "viewer" | "client"
   joinedAt: string
 }
 
@@ -25,6 +25,8 @@ export interface Project {
   visibility: "private" | "public"
   projectType: string
   ownerId: string
+  seatLimit?: number
+  accessExpiresAt?: string
   members: ProjectMember[]
   client: unknown | null
   budget: unknown | null
@@ -59,6 +61,8 @@ export interface ProjectStats {
 }
 
 export interface CreateProjectPayload {
+  seatLimit?: number
+  accessExpiresAt?: string
   name: string
   identifier: string
   description?: string

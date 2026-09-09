@@ -25,6 +25,7 @@ export async function connectDB(): Promise<void> {
 async function ensureIndexes(): Promise<void> {
   try {
     await Promise.all([
+      getDB().collection("deliverables").createIndex({ projectId: 1, updatedAt: -1 }),
       projectsCollection().createIndex(
         { "members.userId": 1, deletedAt: 1, updatedAt: -1 },
         { background: true },

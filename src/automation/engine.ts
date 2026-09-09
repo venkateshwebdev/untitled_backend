@@ -2,6 +2,8 @@ import { ObjectId } from "mongodb"
 import { getDB } from "../config/db.js"
 import { getIO } from "../config/socket.js"
 import { messagesCollection, conversationsCollection, channelsCollection } from "../config/db.js"
+import { assertActiveProject, isResourceId } from "../middleware/projectAccess.js"
+import { ApiError } from "../utils/apiError.js"
 
 // ─── Types ───────────────────────────────────────────────────────────────────
 
@@ -218,8 +220,7 @@ async function executeSendChannelMessage(
   event: AutomationEvent,
 ) {
   const { channelId, messageTemplate } = config
-  if (!channelId || !messageTemplate) return
-  if (!ObjectId.isValid(channelId)) return
+  if (!isResourceId(channelId) || typeof messageTemplate !== "string" || !messageTemplate) return
 
   const channel = await channelsCollection().findOne({
     _id: new ObjectId(channelId),
@@ -251,6 +252,7 @@ async function executeSendChannelMessage(
     updatedAt: now,
   }
 
+  await assertActiveProject(event.projectId, undefined, true)
   const result = await messagesCollection().insertOne(message)
   const saved = { ...message, _id: result.insertedId.toString() }
 
@@ -281,6 +283,7 @@ async function executeSendChannelMessage(
       createdAt: cardNow,
       updatedAt: cardNow,
     }
+    await assertActiveProject(event.projectId, undefined, true)
     const cardResult = await messagesCollection().insertOne(cardMessage)
     const savedCard = { ...cardMessage, _id: cardResult.insertedId.toString() }
     try {
@@ -297,7 +300,7 @@ async function executeSendDM(
 ) {
   let recipientId = config.recipientId
   const messageTemplate = config.messageTemplate
-  if (!messageTemplate) return
+  if (typeof messageTemplate !== "string" || !messageTemplate) return
 
   if (recipientId === "__assignee__") {
     recipientId = event.data.task?.assigneeId
@@ -305,7 +308,12 @@ async function executeSendDM(
     recipientId = event.data.task?.creatorId
   }
 
-  if (!recipientId) return
+  if (typeof recipientId !== "string" || !recipientId.trim() || recipientId === event.userId) return
+
+  const project = await assertActiveProject(event.projectId, event.userId, true)
+  if (!project.members?.some((member: { userId: string }) => member.userId === recipientId)) {
+    throw ApiError.forbidden("Automation recipient must belong to this project")
+  }
 
   const participantIds = [event.userId, recipientId].sort()
 
@@ -319,11 +327,6 @@ async function executeSendDM(
   const now = new Date().toISOString()
 
   if (!conversation) {
-    const project = await getDB().collection("projects").findOne({
-      _id: new ObjectId(event.projectId),
-      deletedAt: null,
-    })
-
     const participants = participantIds.map((uid) => {
       const member = project?.members?.find((m: any) => m.userId === uid)
       return {
@@ -344,6 +347,7 @@ async function executeSendDM(
       updatedAt: now,
     }
 
+    await assertActiveProject(event.projectId, undefined, true)
     const result = await conversationsCollection().insertOne(newConv)
     conversation = { ...newConv, _id: result.insertedId }
   }
@@ -371,12 +375,14 @@ async function executeSendDM(
     updatedAt: now,
   }
 
+  await assertActiveProject(event.projectId, undefined, true)
   const msgResult = await messagesCollection().insertOne(message)
   const saved = { ...message, _id: msgResult.insertedId.toString() }
 
   const preview = content.slice(0, 100) + (content.length > 100 ? "..." : "")
+  await assertActiveProject(event.projectId, undefined, true)
   await conversationsCollection().updateOne(
-    { _id: conversation._id },
+    { _id: conversation._id, projectId: event.projectId },
     { $set: { lastMessageAt: now, lastMessagePreview: preview, updatedAt: now } },
   )
 
@@ -408,11 +414,13 @@ async function executeSendDM(
       createdAt: cardNow,
       updatedAt: cardNow,
     }
+    await assertActiveProject(event.projectId, undefined, true)
     const cardResult = await messagesCollection().insertOne(cardMessage)
     const savedCard = { ...cardMessage, _id: cardResult.insertedId.toString() }
 
+    await assertActiveProject(event.projectId, undefined, true)
     await conversationsCollection().updateOne(
-      { _id: conversation._id },
+      { _id: conversation._id, projectId: event.projectId },
       { $set: { lastMessageAt: cardNow, lastMessagePreview: "Shared a task", updatedAt: cardNow } },
     )
 
@@ -431,20 +439,21 @@ async function executeUpdateTaskStatus(
 ) {
   let targetTaskId = config.targetTaskId
   const status = config.status
-  if (!status) return
+  if (!["backlog", "todo", "in_progress", "in_review", "done", "cancelled"].includes(status)) return
 
   if (targetTaskId === "__parent__") {
     targetTaskId = event.data.task?.parentId
   }
 
-  if (!targetTaskId || !ObjectId.isValid(targetTaskId)) return
+  if (!isResourceId(targetTaskId)) return
 
   const now = new Date().toISOString()
   const updates: Record<string, unknown> = { status, updatedAt: now }
   if (status === "done") updates.completedAt = now
   if (status === "cancelled") updates.cancelledAt = now
 
-  await getDB().collection("tasks").updateOne(
+  await assertActiveProject(event.projectId, undefined, true)
+  const result = await getDB().collection("tasks").updateOne(
     { _id: new ObjectId(targetTaskId), projectId: event.projectId, deletedAt: null },
     {
       $set: updates,
@@ -464,6 +473,7 @@ async function executeUpdateTaskStatus(
       },
     } as any,
   )
+  if (!result.matchedCount) return
 
   try {
     const io = getIO()
@@ -479,14 +489,18 @@ async function executeAutoAssignTask(
   event: AutomationEvent,
 ) {
   const { userId, userName } = config
-  if (!userId) return
+  if (typeof userId !== "string" || !userId.trim()) return
 
   const taskId = event.data.task?._id?.toString() ?? event.data.task?._id
-  if (!taskId || !ObjectId.isValid(taskId)) return
+  if (!isResourceId(taskId)) return
 
   const now = new Date().toISOString()
 
-  await getDB().collection("tasks").updateOne(
+  const project = await assertActiveProject(event.projectId, undefined, true)
+  if (!project.members?.some((member: { userId: string }) => member.userId === userId)) {
+    throw ApiError.forbidden("Automation assignee must belong to this project")
+  }
+  const result = await getDB().collection("tasks").updateOne(
     { _id: new ObjectId(taskId), projectId: event.projectId, deletedAt: null },
     {
       $set: {
@@ -510,6 +524,7 @@ async function executeAutoAssignTask(
       },
     } as any,
   )
+  if (!result.matchedCount) return
 
   try {
     const io = getIO()
@@ -528,6 +543,9 @@ async function executeAction(
   context: Record<string, any>,
   event: AutomationEvent,
 ) {
+  // Re-read at each action boundary: a queued event must not keep writing after
+  // project completion, expiry, or deletion while earlier actions were running.
+  await assertActiveProject(event.projectId, undefined, true)
   switch (action.type) {
     case "send-channel-message":
       await executeSendChannelMessage(action.config, context, event)
@@ -559,6 +577,22 @@ function cleanupRecentExecutions() {
 // ─── Main Entry Point ────────────────────────────────────────────────────────
 
 export async function processEvent(event: AutomationEvent): Promise<void> {
+  await assertActiveProject(event.projectId, undefined, true)
+  // Trigger resources must be from the event's project, not just its targets.
+  for (const [key, collection] of [["task", "tasks"], ["document", "documents"], ["cycle", "task_cycles"]]) {
+    const resource = event.data?.[key]
+    if (!resource) continue
+    const rawId = resource._id ?? resource.id
+    const id = rawId instanceof ObjectId ? rawId.toHexString() : rawId
+    if (resource.projectId !== undefined && resource.projectId !== event.projectId) {
+      throw ApiError.forbidden("Cross-project automation resource")
+    }
+    if (!isResourceId(id) || !(await getDB().collection(collection).findOne({
+      _id: new ObjectId(id), projectId: event.projectId, deletedAt: null,
+    }))) {
+      throw ApiError.forbidden("Automation resource does not belong to this project")
+    }
+  }
   const automations = await automationsCollection()
     .find({
       projectId: event.projectId,
@@ -591,8 +625,9 @@ export async function processEvent(event: AutomationEvent): Promise<void> {
         await executeAction(action as AutomationAction, context, event)
       }
 
+      await assertActiveProject(event.projectId, undefined, true)
       await automationsCollection().updateOne(
-        { _id: automation._id },
+        { _id: automation._id, projectId: event.projectId },
         {
           $set: { lastTriggeredAt: new Date().toISOString() },
           $inc: { triggerCount: 1 },

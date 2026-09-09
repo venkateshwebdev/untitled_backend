@@ -9,13 +9,21 @@ import { ApiError } from "../utils/apiError.js"
 import { ApiResponse } from "../utils/apiResponse.js"
 import { validateObjectId } from "../middleware/validate.js"
 import type { CreateProjectPayload } from "../types/index.js"
+import { assertProjectWritable, validateAccessExpiry, validateSeatLimit } from "../utils/projectPolicy.js"
 
 export async function createProject(req: Request, res: Response) {
   const body: CreateProjectPayload = req.body
 
-  if (!body.name || !body.identifier || !body.icon) {
+  if (typeof body?.name !== "string" || !body.name.trim() || body.name.length > 120 ||
+      typeof body.identifier !== "string" || !/^[a-zA-Z0-9]{1,5}$/.test(body.identifier) ||
+      typeof body.icon !== "string" || !body.icon.trim()) {
     throw ApiError.badRequest("Name, identifier, and icon are required")
   }
+
+  const seatLimit = validateSeatLimit(body.seatLimit ?? 3)
+  const accessExpiresAt = validateAccessExpiry(body.accessExpiresAt ?? new Date(Date.now() + 30 * 86400000).toISOString())
+  if (body.description !== undefined && (typeof body.description !== "string" || body.description.length > 10000)) throw ApiError.badRequest("Project description must be at most 10,000 characters")
+  if (body.projectType && !["client", "internal", "freelance"].includes(body.projectType)) throw ApiError.badRequest("Invalid project type")
 
   const identifier = body.identifier.toUpperCase().slice(0, 5)
 
@@ -39,6 +47,8 @@ export async function createProject(req: Request, res: Response) {
     visibility: body.visibility ?? "private",
     projectType: body.projectType ?? "internal",
     ownerId: req.user.id,
+    seatLimit,
+    accessExpiresAt,
     members: [
       {
         userId: req.user.id,
@@ -99,10 +109,10 @@ export async function createProject(req: Request, res: Response) {
 }
 
 export async function listProjects(req: Request, res: Response) {
-  const page = Math.max(1, parseInt(req.query.page as string ?? "1", 10))
+  const page = Math.max(1, parseInt(req.query.page as string ?? "1", 10) || 1)
   const pageSize = Math.min(
     100,
-    Math.max(1, parseInt(req.query.pageSize as string ?? "15", 10)),
+    Math.max(1, parseInt(req.query.pageSize as string ?? "15", 10) || 15),
   )
 
   const filter = {
@@ -119,6 +129,9 @@ export async function listProjects(req: Request, res: Response) {
     projectType: 1,
     stats: 1,
     members: 1,
+    ownerId: 1,
+    seatLimit: 1,
+    accessExpiresAt: 1,
     dueDate: 1,
     createdAt: 1,
   }
@@ -177,10 +190,27 @@ export async function updateProject(req: Request, res: Response) {
     throw ApiError.forbidden("Only owners and admins can update the project")
   }
 
+  const lifecycleChange = ["seatLimit", "accessExpiresAt", "status"].some((field) => req.body[field] !== undefined)
+  if (lifecycleChange && member.role !== "owner") throw ApiError.forbidden("Only the owner can change project capacity or lifecycle")
+  if (Object.keys(req.body).some((field) => !["seatLimit", "accessExpiresAt", "status"].includes(field))) {
+    assertProjectWritable({ status: project.status, accessExpiresAt: project.accessExpiresAt })
+  }
+  if (req.body.projectType !== undefined && !["client", "internal", "freelance"].includes(req.body.projectType)) throw ApiError.badRequest("Invalid project type")
+  for (const field of ["startDate", "dueDate"]) {
+    const value = req.body[field]
+    if (value !== undefined && value !== "" && (typeof value !== "string" || !Number.isFinite(Date.parse(value)))) throw ApiError.badRequest(`Invalid ${field}`)
+  }
+  if (req.body.seatLimit !== undefined) validateSeatLimit(req.body.seatLimit, project.members.length)
+  if (req.body.accessExpiresAt !== undefined) req.body.accessExpiresAt = validateAccessExpiry(req.body.accessExpiresAt)
+  if (req.body.status !== undefined && !["active", "on_hold", "completed", "archived"].includes(req.body.status)) throw ApiError.badRequest("Invalid project status")
+  if (req.body.name !== undefined && (typeof req.body.name !== "string" || !req.body.name.trim() || req.body.name.length > 120)) throw ApiError.badRequest("Project name must be 1–120 characters")
+  if (req.body.description !== undefined && (typeof req.body.description !== "string" || req.body.description.length > 10000)) throw ApiError.badRequest("Project description is too long")
+
   const allowedFields = [
     "name", "description", "icon", "color", "status",
     "visibility", "projectType", "client", "budget",
     "startDate", "dueDate", "tags", "category", "settings",
+    "seatLimit", "accessExpiresAt",
   ]
   const updates: Record<string, unknown> = {}
   for (const field of allowedFields) {
@@ -189,11 +219,17 @@ export async function updateProject(req: Request, res: Response) {
     }
   }
   updates.updatedAt = new Date().toISOString()
+  if (updates.status !== undefined) {
+    updates.completedAt = updates.status === "completed" ? updates.updatedAt : null
+    updates.archivedAt = updates.status === "archived" ? updates.updatedAt : null
+  }
+  if (typeof updates.name === "string") updates.name = updates.name.trim()
 
-  await projectsCollection().updateOne(
-    { _id: new ObjectId(id) },
+  const result = await projectsCollection().updateOne(
+    { _id: new ObjectId(id), deletedAt: null, ...(req.body.seatLimit !== undefined ? { $expr: { $lte: [{ $size: "$members" }, req.body.seatLimit] } } : {}) },
     { $set: updates },
   )
+  if (!result.matchedCount) throw ApiError.conflict("Project membership changed; refresh before changing capacity")
 
   const updated = await projectsCollection().findOne({ _id: new ObjectId(id) })
   const payload = { ...updated, _id: updated!._id.toString() }
