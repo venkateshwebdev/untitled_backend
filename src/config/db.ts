@@ -1,4 +1,4 @@
-import { MongoClient, Db, Collection } from "mongodb"
+import { MongoClient, Db, Collection, type ClientSession } from "mongodb"
 import { env } from "./env.js"
 
 let client: MongoClient
@@ -20,12 +20,43 @@ export async function connectDB(): Promise<void> {
   console.log(`MongoDB connected: ${db.databaseName}`)
 
   await ensureIndexes()
+  await (await import("../collab/notebookCollab.js")).ensureCollabIndexes()
+  // Idempotent removals depend on this index, so it is required rather than best effort.
+  await getDB().collection("audit_events").createIndex(
+    { projectId: 1, operationId: 1 },
+    { unique: true, partialFilterExpression: { operationId: { $type: "string" } } },
+  )
+}
+
+/**
+ * Runs a multi-collection change atomically. Requires a replica set (Atlas, or
+ * the local script's single-node set); there is no silent non-transactional fallback.
+ */
+export async function withTransaction<T>(work: (session: ClientSession) => Promise<T>): Promise<T> {
+  const session = client.startSession()
+  try {
+    let result!: T
+    await session.withTransaction(async () => {
+      result = await work(session)
+    }, { readConcern: { level: "snapshot" }, writeConcern: { w: "majority" } })
+    return result
+  } finally {
+    await session.endSession()
+  }
 }
 
 async function ensureIndexes(): Promise<void> {
   try {
     await Promise.all([
       getDB().collection("deliverables").createIndex({ projectId: 1, updatedAt: -1 }),
+      getDB().collection("calendar_events").createIndex(
+        { projectId: 1, deletedAt: 1, searchStart: 1, searchEnd: 1 },
+        { background: true },
+      ),
+      getDB().collection("calendar_events").createIndex(
+        { projectId: 1, operationId: 1 },
+        { unique: true, partialFilterExpression: { operationId: { $type: "string" } }, background: true },
+      ),
       projectsCollection().createIndex(
         { "members.userId": 1, deletedAt: 1, updatedAt: -1 },
         { background: true },

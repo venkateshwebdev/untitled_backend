@@ -94,7 +94,10 @@ export async function sendMessage(req: Request, res: Response) {
 
   await assertProjectMembership(projectId, req.user.id)
   if (channelId) await getAccessibleChannel(channelId, req.user.id, projectId)
-  if (conversationId) await getAccessibleConversation(conversationId, req.user.id, projectId)
+  if (conversationId) {
+    const conversation = await getAccessibleConversation(conversationId, req.user.id, projectId)
+    if (conversation.readOnly) throw ApiError.forbidden("This person is no longer in the project")
+  }
 
   if (clientId) {
     const existing = await messagesCollection().findOne({

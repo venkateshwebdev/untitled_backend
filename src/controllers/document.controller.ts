@@ -215,12 +215,23 @@ export async function updateDocument(req: Request, res: Response) {
     throw ApiError.forbidden("You do not have edit access to this document")
   }
 
-  const { name, content } = req.body
+  const { name, content, snapshotSeq } = req.body
   const now = new Date().toISOString()
   const updates: Record<string, unknown> = { updatedAt: now }
 
   if (name !== undefined) updates.name = name.trim()
-  if (content !== undefined) updates.content = content
+  // Live-edited notebooks keep their content in the collaboration log; `content`
+  // is a derived snapshot for previews and export. Only a snapshot at least as
+  // new as the stored one may replace it, and outdated tabs (no snapshotSeq) are refused.
+  let snapshotFilter: Record<string, unknown> = {}
+  if (content !== undefined && doc.collab?.enabled) {
+    if (!Number.isSafeInteger(snapshotSeq) || snapshotSeq < 0) {
+      throw ApiError.conflict("This notebook now uses live editing. Refresh the page to keep editing.")
+    }
+    updates.content = content
+    updates["collab.snapshotSeq"] = snapshotSeq
+    snapshotFilter = { $or: [{ "collab.snapshotSeq": { $exists: false } }, { "collab.snapshotSeq": { $lte: snapshotSeq } }] }
+  } else if (content !== undefined) updates.content = content
 
   const versionEntry = {
     id: new ObjectId().toString(),
@@ -230,16 +241,20 @@ export async function updateDocument(req: Request, res: Response) {
     action: "edited",
   }
 
-  await documentsCollection().updateOne(
-    { _id: new ObjectId(id) },
+  const result = await documentsCollection().updateOne(
+    { _id: new ObjectId(id), ...snapshotFilter },
     {
       $set: updates,
       $push: { versions: { $each: [versionEntry], $slice: -50 } } as any,
       $addToSet: { savedBy: req.user.id } as any,
     },
   )
+  // An older snapshot than the stored one is simply not applied.
+  if (!result.matchedCount && name !== undefined) {
+    await documentsCollection().updateOne({ _id: new ObjectId(id) }, { $set: { name: updates.name, updatedAt: now } })
+  }
 
-  return ApiResponse.success(res, { success: true, versionId: versionEntry.id, updatedAt: now })
+  return ApiResponse.success(res, { success: true, versionId: versionEntry.id, updatedAt: now, applied: result.matchedCount > 0 })
 }
 
 export async function updateSharing(req: Request, res: Response) {

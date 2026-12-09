@@ -39,7 +39,7 @@ export function assertProjectRole(
   if (!role || !["owner", "admin", "member", "client"].includes(role)) {
     throw ApiError.forbidden("Your project role does not permit writes")
   }
-  if (role === "client" && resource && !["messages", "conversations", "documents", "deliverables"].includes(resource)) {
+  if (role === "client" && resource && !["messages", "conversations", "documents", "deliverables", "event-responses"].includes(resource)) {
     throw ApiError.forbidden("Clients cannot modify this project resource")
   }
 }
@@ -50,6 +50,14 @@ async function resourceProject(collection: string, id: unknown): Promise<string>
   if (!resource) throw ApiError.notFound("Resource not found")
   if (!isResourceId(resource.projectId)) throw ApiError.forbidden("Resource has no project")
   return resource.projectId
+}
+
+// Nested project routes name their own resource so client permissions stay explicit.
+function projectSubresource(segments: string[]): string {
+  const nested = segments[2]?.toLowerCase()
+  if (nested === "deliverables") return "deliverables"
+  if (nested === "events") return segments[4]?.toLowerCase() === "rsvp" ? "event-responses" : "events"
+  return "projects"
 }
 
 async function authorizeRequest(req: Request) {
@@ -68,10 +76,13 @@ async function authorizeRequest(req: Request) {
   if (resource === "invitations") return // Controller owns invite acceptance and lifecycle.
   if (resource === "projects" && isResourceId(id) && !segments.slice(2).some(Boolean) &&
       ["PATCH", "DELETE"].includes(req.method)) return // Owner-only lifecycle controller.
+  // Member removal authorizes per role in its controller: viewers and clients may
+  // leave, and offboarding must work on read-only projects.
+  if (resource === "projects" && isResourceId(id) && segments[2]?.toLowerCase() === "members") return
 
   const check = async (projectId: string) => {
     const project = await assertActiveProject(projectId, req.user.id, write)
-    if (write) assertProjectRole(project, req.user.id, resource === "projects" && segments[2]?.toLowerCase() === "deliverables" ? "deliverables" : resource)
+    if (write) assertProjectRole(project, req.user.id, resource === "projects" ? projectSubresource(segments) : resource)
   }
 
   // Bulk updates do not carry a trustworthy projectId. Validate all IDs before

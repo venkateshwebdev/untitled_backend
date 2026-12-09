@@ -1,4 +1,5 @@
 import { Request, Response } from "express"
+import { validateWorkingHours } from "../utils/calendarPolicy.js"
 import { ObjectId } from "mongodb"
 import {
   projectsCollection,
@@ -133,6 +134,7 @@ export async function listProjects(req: Request, res: Response) {
     seatLimit: 1,
     accessExpiresAt: 1,
     dueDate: 1,
+    workingHours: 1,
     createdAt: 1,
   }
 
@@ -205,12 +207,13 @@ export async function updateProject(req: Request, res: Response) {
   if (req.body.status !== undefined && !["active", "on_hold", "completed", "archived"].includes(req.body.status)) throw ApiError.badRequest("Invalid project status")
   if (req.body.name !== undefined && (typeof req.body.name !== "string" || !req.body.name.trim() || req.body.name.length > 120)) throw ApiError.badRequest("Project name must be 1–120 characters")
   if (req.body.description !== undefined && (typeof req.body.description !== "string" || req.body.description.length > 10000)) throw ApiError.badRequest("Project description is too long")
+  if (req.body.workingHours !== undefined) req.body.workingHours = validateWorkingHours(req.body.workingHours)
 
   const allowedFields = [
     "name", "description", "icon", "color", "status",
     "visibility", "projectType", "client", "budget",
     "startDate", "dueDate", "tags", "category", "settings",
-    "seatLimit", "accessExpiresAt",
+    "seatLimit", "accessExpiresAt", "workingHours",
   ]
   const updates: Record<string, unknown> = {}
   for (const field of allowedFields) {

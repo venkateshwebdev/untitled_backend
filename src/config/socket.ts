@@ -5,6 +5,8 @@ import { getDB } from "./db.js"
 import { allowInsecureDevAuth, verifySocketToken } from "../middleware/auth.js"
 import { assertActiveProject, assertProjectRole, isResourceId } from "../middleware/projectAccess.js"
 import { ApiError } from "../utils/apiError.js"
+import { assertDocumentAccess } from "../utils/documentAccess.js"
+import { registerCollabHandlers } from "../collab/socketHandlers.js"
 
 let io: Server
 
@@ -59,22 +61,6 @@ function validDocumentPayload(data: unknown): data is { docType: string; docId: 
   if (!data || typeof data !== "object") return false
   const { docType, docId } = data as Record<string, unknown>
   return typeof docType === "string" && ["notebook", "design", "workflow"].includes(docType) && isResourceId(docId)
-}
-
-async function assertDocumentAccess(data: { docType: string; docId: string }, userId: string, write = false) {
-  const doc = await getDB().collection("documents").findOne({
-    _id: new ObjectId(data.docId), type: data.docType, deletedAt: null,
-  })
-  if (!doc) throw ApiError.notFound("Document not found")
-  // Public visibility is only public to members of this paid project.
-  await assertActiveProject(doc.projectId, userId, write)
-  const owner = doc.ownerId === userId
-  const collaborator = doc.collaborators?.find((member: { userId: string }) => member.userId === userId)
-  const shared = ["project", "public"].includes(doc.sharing?.visibility)
-  const allowed = write
-    ? owner || ["edit", "admin"].includes(collaborator?.access) || (shared && doc.sharing?.generalAccess === "edit")
-    : owner || !!collaborator || shared
-  if (!allowed) throw ApiError.forbidden("No document access")
 }
 
 function parseHaloRoom(roomId: unknown) {
@@ -238,6 +224,9 @@ export function initSocket(httpServer: HttpServer): Server {
       if (isResourceId(threadId)) return socket.leave(`thread:${threadId}`)
     })
 
+    // ─── Live notebook collaboration (Yjs) ──────────────────────────────
+    registerCollabHandlers(io, socket, userId)
+
     // ─── Document collaboration rooms ──────────────────────────────────
 
     on("join-document", async (data: { docType: string; docId: string }) => {
@@ -285,7 +274,10 @@ export function initSocket(httpServer: HttpServer): Server {
       if (!validDocumentPayload(data)) return
       const room = `doc:${data.docType}:${data.docId}`
       if (!socket.rooms.has(room)) return
-      await assertDocumentAccess(data, userId, true)
+      const doc = await assertDocumentAccess(data, userId, true)
+      // Live-edited notebooks sync through collab:update; whole-page broadcasts
+      // from outdated tabs would overwrite concurrent work.
+      if (doc.collab?.enabled) return
       socket.to(room).emit("document-change", {
         userId,
         docType: data.docType,

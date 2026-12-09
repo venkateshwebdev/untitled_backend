@@ -9,7 +9,8 @@ import type { Request, Response } from "express"
 process.env.NODE_ENV = "test"
 process.env.MONGODB_URI = "mongodb://127.0.0.1:1/authorization-tests"
 process.env.ALLOW_INSECURE_DEV_AUTH = "true"
-delete process.env.INTERNAL_API_SECRET
+// Empty, not deleted: config/env.ts runs dotenv, which would reload a local .env value.
+process.env.INTERNAL_API_SECRET = ""
 
 type Row = Record<string, any>
 const rows = new Map<string, Row[]>()
@@ -179,6 +180,21 @@ test("client delivery reviews reach their controller but inactive reviews do not
   forbidden(await request(`/projects/${projectId}/deliverables/${resourceId}`, "PATCH", { status: "approved" }))
   seedProject("client", { status: "completed" })
   forbidden(await request(`/projects/${projectId}/deliverables/${resourceId}`, "PATCH", { status: "approved" }))
+})
+
+test("clients may answer calendar invitations but not manage events; viewers stay read-only", async () => {
+  seedProject("client")
+  assert.equal(await request(`/projects/${projectId}/events/${resourceId}/rsvp`, "POST", { response: "accepted" }), undefined)
+  assert.equal(await request(`/projects/${projectId}/events`, "GET", {}, { from: "x", to: "y" }), undefined)
+  forbidden(await request(`/projects/${projectId}/events`, "POST", {}))
+  forbidden(await request(`/projects/${projectId}/events/${resourceId}`, "PATCH", {}))
+  forbidden(await request(`/projects/${projectId}/events/${resourceId}`, "DELETE"))
+  seedProject("viewer")
+  forbidden(await request(`/projects/${projectId}/events/${resourceId}/rsvp`, "POST", { response: "accepted" }))
+  seedProject("member")
+  assert.equal(await request(`/projects/${projectId}/events`, "POST", {}), undefined)
+  seedProject("member", { status: "completed" })
+  forbidden(await request(`/projects/${projectId}/events`, "POST", {}))
 })
 
 test("public document ownership/collaboration never bypasses project membership", async () => {

@@ -13,6 +13,7 @@ import {
   togglePin,
   toggleSaveToLibrary,
 } from "../controllers/document.controller.js"
+import { getCollabState, seedCollab, submitCollabUpdate } from "../controllers/collab.controller.js"
 
 const router = Router()
 
@@ -27,5 +28,8 @@ router.patch("/:id/save", asyncHandler(toggleSaveToLibrary))
 router.post("/:id/request-access", asyncHandler(requestAccess))
 router.delete("/:id", asyncHandler(deleteDocument))
 router.get("/:id/versions", asyncHandler(getVersions))
+router.get("/:id/collab/state", asyncHandler(getCollabState))
+router.post("/:id/collab/seed", asyncHandler(seedCollab))
+router.post("/:id/collab/updates", asyncHandler(submitCollabUpdate))
 
 export default router

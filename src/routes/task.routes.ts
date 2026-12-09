@@ -16,6 +16,7 @@ import {
   updateCycle,
   deleteCycle,
 } from "../controllers/task.controller.js"
+import { getTaskCollabState, seedTaskCollab, submitTaskCollabUpdate } from "../controllers/collab.controller.js"
 
 const router = Router()
 
@@ -32,6 +33,10 @@ router.post("/cycles", asyncHandler(createCycle))
 router.get("/cycles", asyncHandler(getCycles))
 router.patch("/cycles/:id", asyncHandler(updateCycle))
 router.delete("/cycles/:id", asyncHandler(deleteCycle))
+
+router.get("/:id/collab/state", asyncHandler(getTaskCollabState))
+router.post("/:id/collab/seed", asyncHandler(seedTaskCollab))
+router.post("/:id/collab/updates", asyncHandler(submitTaskCollabUpdate))
 
 router.get("/:id", asyncHandler(getTask))
 router.patch("/:id", asyncHandler(updateTask))

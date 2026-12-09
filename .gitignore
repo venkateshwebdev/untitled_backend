@@ -29,3 +29,5 @@ yarn-error.log*
 
 # Coverage
 coverage/
+
+/.local-data/

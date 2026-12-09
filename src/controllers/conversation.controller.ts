@@ -52,6 +52,16 @@ export async function createConversation(req: Request, res: Response) {
       $expr: { $eq: [{ $size: "$participants" }, 2] },
     })
     if (existing) {
+      // Both people are members again (checked above), so a DM closed by an
+      // earlier removal reopens with its history.
+      if (existing.readOnly) {
+        await conversationsCollection().updateOne(
+          { _id: existing._id },
+          { $unset: { readOnly: "", readOnlyReason: "" }, $set: { updatedAt: new Date().toISOString() } },
+        )
+        delete existing.readOnly
+        delete existing.readOnlyReason
+      }
       return ApiResponse.success(res, {
         ...existing,
         _id: existing._id.toString(),

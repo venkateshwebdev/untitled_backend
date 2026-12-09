@@ -1,5 +1,5 @@
 import { Request, Response } from "express"
-import { ObjectId } from "mongodb"
+import { ObjectId, type Document } from "mongodb"
 import { getDB } from "../config/db.js"
 import { ApiError } from "../utils/apiError.js"
 import { ApiResponse } from "../utils/apiResponse.js"
@@ -211,11 +211,21 @@ export async function updateTask(req: Request, res: Response) {
     "dueDate", "estimate", "parentId", "sortOrder", "starred",
   ]
 
+  // Live descriptions sync through the collaboration log; `description` is a
+  // derived snapshot. Only one at least as new as the stored one may replace it,
+  // and outdated tabs (no descriptionSeq) are refused.
+  const liveDescription = req.body.description !== undefined && !!task.descriptionCollab?.enabled
+  const descriptionSeq = req.body.descriptionSeq
+  if (liveDescription && (!Number.isSafeInteger(descriptionSeq) || descriptionSeq < 0)) {
+    throw ApiError.conflict("This description now uses live editing. Refresh the page to keep editing.")
+  }
+
   const now = new Date().toISOString()
   const updates: Record<string, unknown> = { updatedAt: now }
   const activityEntries: any[] = []
 
   for (const field of allowedFields) {
+    if (field === "description" && liveDescription) continue
     if (req.body[field] !== undefined) {
       const oldVal = task[field]
       const newVal = req.body[field]
@@ -262,6 +272,33 @@ export async function updateTask(req: Request, res: Response) {
   }
 
   await tasksCollection().updateOne({ _id: new ObjectId(id) }, updateOps)
+
+  if (liveDescription) {
+    const description = req.body.description
+    const entry = {
+      userId: req.user.id, userName: req.user.name, action: "updated", field: "description",
+      from: "(description)", to: "(description)", timestamp: now,
+    }
+    const changed = JSON.stringify(task.description) !== JSON.stringify(description)
+    const result = await tasksCollection().updateOne(
+      {
+        _id: new ObjectId(id),
+        $or: [
+          { "descriptionCollab.snapshotSeq": { $exists: false } },
+          { "descriptionCollab.snapshotSeq": { $lte: descriptionSeq } },
+        ],
+      },
+      {
+        $set: { description, "descriptionCollab.snapshotSeq": descriptionSeq },
+        ...(changed ? { $push: { activity: { $each: [entry], $slice: -100 } } } : {}),
+      } as Document,
+    )
+    // An older snapshot than the stored one is simply not applied.
+    if (result.matchedCount) {
+      updates.description = description
+      if (changed) activityEntries.push(entry)
+    }
+  }
 
   const updated = { ...task, ...updates, _id: id, activity: [...(task.activity ?? []), ...activityEntries] }
 

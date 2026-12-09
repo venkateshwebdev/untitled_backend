@@ -60,6 +60,28 @@ changes requires a note. Reviews use a revision predicate to reject conflicting
 decisions and append actor, timestamp and note to history. This is a product audit
 history, not a cryptographically signed or legally certified acceptance record.
 
+## Calendar API
+
+Project events live in `calendar_events` and share the same project gate:
+
+| Method | Route | Behaviour |
+| --- | --- | --- |
+| GET | `/projects/:id/events?from&to` | Events overlapping an ISO range (at most 400 days), including repeating series |
+| POST | `/projects/:id/events` | Create; optional `operationId` makes retries return the original event |
+| PATCH | `/projects/:id/events/:eventId` | Edit with the current `revision`; a stale revision returns 409 |
+| DELETE | `/projects/:id/events/:eventId` | Soft delete |
+| POST | `/projects/:id/events/:eventId/rsvp` | Invitee answers `accepted`, `tentative` or `declined` |
+
+Timed events store UTC instants; all-day events store dates with an exclusive end.
+Repeats (`daily`, `weekdays`, `weekly`, `monthly`, optional inclusive `until`) keep
+the organizer's IANA `timeZone`, and clients expand them on that zone's wall clock.
+Owners, admins and members schedule events; organizers manage their own events and
+owners/admins manage any. Clients may only answer invitations; viewers are read-only.
+Moving an event asks invitees to respond again. Answers do not bump the revision.
+Changes are broadcast to the project room as `calendar-event-updated` and
+`calendar-event-deleted`. Reminders and notification delivery are not implemented;
+they depend on the planned durable scheduler.
+
 ## Validation
 
 - `pnpm typecheck`: backend types.
@@ -73,3 +95,16 @@ scripts are explicitly disabled in the pnpm workspace policy.
 
 See the frontend [product readiness report](../untitled/docs/PRODUCT_READINESS.md)
 for launch gaps. This repository is not yet a production billing system.
+
+## Persistent local development database
+
+`pnpm db:local` starts MongoDB bound to `127.0.0.1:27017`, storing data under
+`.local-data/mongodb` and logs in `.local-data/mongodb.log`. It uses `MONGOD_BINARY`,
+an already cached MongoDB executable, or `mongod` on PATH. It does not download
+software or use an ephemeral database. Keep it running while using `pnpm dev`.
+
+In development, `.env.local` overrides values from `.env`; explicit process
+variables take precedence. Production reads `.env` and process variables, not
+`.env.local`. Use the same MongoDB URI in frontend and backend for authentication
+and project records. The current local override points to `untitled_local`;
+original remote connection settings remain in `.env`.

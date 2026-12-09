@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "tsx watch src/index.ts",
+    "db:local": "node scripts/start-local-database.mjs",
     "build": "tsc",
     "typecheck": "tsc --noEmit",
     "test": "tsx --test tests/*.test.ts",
@@ -15,7 +16,8 @@
     "dotenv": "^16.4.7",
     "express": "^4.21.2",
     "mongodb": "^6.12.0",
-    "socket.io": "^4.8.3"
+    "socket.io": "^4.8.3",
+    "yjs": "13.6.30"
   },
   "devDependencies": {
     "@types/cors": "^2.8.17",
