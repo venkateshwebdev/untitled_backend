@@ -112,6 +112,7 @@ export interface ConversationParticipant {
 }
 
 export interface Message {
+  mentions?: { userIds: string[]; here: boolean; recipientIds: string[] }
   _id?: string
   projectId: string
   channelId: string | null

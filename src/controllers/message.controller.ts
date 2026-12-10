@@ -1,3 +1,4 @@
+import { resolveMessageMentions, messagePreview } from "../utils/messageMentions.js"
 import { Request, Response } from "express"
 import { ObjectId } from "mongodb"
 import {
@@ -20,6 +21,7 @@ async function assertProjectMembership(projectId: string, userId: string) {
     deletedAt: null,
   })
   if (!project) throw ApiError.forbidden("No access to this project")
+  return project
 }
 
 async function getAccessibleChannel(
@@ -68,13 +70,36 @@ async function assertMessageScopeAccess(message: any, userId: string) {
   throw ApiError.forbidden("Message scope is invalid")
 }
 
+async function messageAudience(projectId: string, userId: string, channelId?: string | null, conversationId?: string | null): Promise<string[]> {
+  const project = await assertProjectMembership(projectId, userId)
+  const members = (project.members ?? []).map((member: { userId: string }) => member.userId) as string[]
+  if (channelId) {
+    const channel = await getAccessibleChannel(channelId, userId, projectId)
+    return channel.type === "private" ? members.filter((id) => channel.members?.includes(id)) : members
+  }
+  if (conversationId) {
+    const conversation = await getAccessibleConversation(conversationId, userId, projectId)
+    if (conversation.readOnly) throw ApiError.forbidden("This person is no longer in the project")
+    const participants = new Set((conversation.participants ?? []).map((person: { userId: string }) => person.userId))
+    return members.filter((id) => participants.has(id))
+  }
+  throw ApiError.badRequest("A conversation is required")
+}
+
+function messageContent(value: unknown): string {
+  if (typeof value !== "string" || !value.trim()) throw ApiError.badRequest("Content is required")
+  if (value.length > 10000) throw ApiError.badRequest("Messages can contain at most 10,000 characters")
+  return value.trim()
+}
+
 // ─── Send Message ────────────────────────────────────────────────────────────
 
 export async function sendMessage(req: Request, res: Response) {
   const { projectId, channelId, conversationId, content, type, threadId, clientId } =
     req.body
 
-  if (!projectId || !content?.trim()) {
+  const text = messageContent(content)
+  if (!projectId) {
     throw ApiError.badRequest("Project ID and content are required")
   }
   if (!channelId && !conversationId) {
@@ -92,12 +117,7 @@ export async function sendMessage(req: Request, res: Response) {
     throw ApiError.badRequest("clientId must be a string")
   }
 
-  await assertProjectMembership(projectId, req.user.id)
-  if (channelId) await getAccessibleChannel(channelId, req.user.id, projectId)
-  if (conversationId) {
-    const conversation = await getAccessibleConversation(conversationId, req.user.id, projectId)
-    if (conversation.readOnly) throw ApiError.forbidden("This person is no longer in the project")
-  }
+  const audience = await messageAudience(projectId, req.user.id, channelId, conversationId)
 
   if (clientId) {
     const existing = await messagesCollection().findOne({
@@ -141,7 +161,8 @@ export async function sendMessage(req: Request, res: Response) {
     senderName: req.user.name,
     senderEmail: req.user.email,
     senderAvatar: req.user.image ?? null,
-    content: content.trim(),
+    content: text,
+    mentions: resolveMessageMentions(text, audience, req.user.id),
     type: type ?? "text",
     threadId: threadId ?? null,
     replyCount: 0,
@@ -164,9 +185,7 @@ export async function sendMessage(req: Request, res: Response) {
   }
 
   if (conversationId) {
-    const preview =
-      content.trim().slice(0, 100) +
-      (content.trim().length > 100 ? "..." : "")
+    const preview = messagePreview(text)
     await conversationsCollection().updateOne(
       { _id: new ObjectId(conversationId) },
       {
@@ -261,6 +280,7 @@ export async function listMessages(req: Request, res: Response) {
       senderEmail: 1,
       senderAvatar: 1,
       content: 1,
+      mentions: 1,
       type: 1,
       threadId: 1,
       replyCount: 1,
@@ -288,14 +308,17 @@ export async function updateMessage(req: Request, res: Response) {
   const { id } = req.params
   validateObjectId(id, "message ID")
 
-  if (!req.body.content?.trim()) {
-    throw ApiError.badRequest("Content is required")
-  }
+  const text = messageContent(req.body.content)
+  const original = await messagesCollection().findOne({ _id: new ObjectId(id), deletedAt: null })
+  if (!original) throw ApiError.notFound("Message not found")
+  if (original.senderId !== req.user.id) throw ApiError.forbidden("You can only edit your own messages")
+  const audience = await messageAudience(original.projectId, req.user.id, original.channelId, original.conversationId)
+  const mentions = resolveMessageMentions(text, audience, req.user.id)
 
   const now = new Date().toISOString()
   const updated = await messagesCollection().findOneAndUpdate(
     { _id: new ObjectId(id), senderId: req.user.id, deletedAt: null },
-    { $set: { content: req.body.content.trim(), editedAt: now, updatedAt: now } },
+    { $set: { content: text, mentions, editedAt: now, updatedAt: now } },
     { returnDocument: "after" },
   )
 
