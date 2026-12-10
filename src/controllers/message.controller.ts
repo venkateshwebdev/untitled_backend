@@ -264,8 +264,20 @@ export async function listMessages(req: Request, res: Response) {
     }
   }
 
+  if (req.query.limit !== undefined && (!/^\d+$/.test(String(req.query.limit)) || !Number.isFinite(limit))) {
+    throw ApiError.badRequest("Invalid message limit")
+  }
   if (before) {
-    filter.createdAt = { $lt: before }
+    if (typeof before !== "string") throw ApiError.badRequest("Invalid message cursor")
+    const [createdAt, id, ...extra] = before.split("|")
+    if (extra.length || !Number.isFinite(Date.parse(createdAt)) || (id && !/^[a-f\d]{24}$/i.test(id))) {
+      throw ApiError.badRequest("Invalid message cursor")
+    }
+    // Timestamp + ID keeps messages with identical timestamps on adjacent pages.
+    filter.$or = id ? [
+      { createdAt: { $lt: createdAt } },
+      { createdAt, _id: { $lt: new ObjectId(id) } },
+    ] : [{ createdAt: { $lt: createdAt } }]
   }
 
   const messages = await messagesCollection()
@@ -291,15 +303,18 @@ export async function listMessages(req: Request, res: Response) {
       pinnedBy: 1,
       createdAt: 1,
     })
-    .sort({ createdAt: -1 })
-    .limit(limit)
+    .sort({ createdAt: -1, _id: -1 })
+    .limit(limit + 1)
     .toArray()
 
-  const data = messages
+  const hasMore = messages.length > limit
+  const page = messages.slice(0, limit)
+  const oldest = page.at(-1)
+  const data = page
     .map((m) => ({ ...m, _id: m._id.toString() }))
     .reverse()
 
-  return ApiResponse.success(res, { data })
+  return ApiResponse.success(res, { data, pagination: { hasMore, nextCursor: hasMore && oldest ? `${oldest.createdAt}|${oldest._id}` : null } })
 }
 
 // ─── Edit Message ────────────────────────────────────────────────────────────

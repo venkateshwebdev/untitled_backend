@@ -97,11 +97,11 @@ async function canAccessHalo(roomId: string, userId: string): Promise<boolean> {
   }
 }
 
-async function haloSignalTargets(socket: Socket, userId: string, targetId: unknown): Promise<string[]> {
+async function haloSignalTargets(socket: Socket, userId: string, targetId: unknown, roomId: unknown): Promise<string[]> {
   if (typeof targetId !== "string" || !targetId.trim() || targetId === userId) return []
   const targets = new Set<string>()
   for (const room of socket.rooms) {
-    if (!parseHaloRoom(room)) continue
+    if (room !== roomId || !parseHaloRoom(room)) continue
     await assertHaloAccess(room, userId)
     if (!(await canAccessHalo(room, targetId))) continue
     const peers = io.sockets.adapter.rooms.get(room)
@@ -113,6 +113,13 @@ async function haloSignalTargets(socket: Socket, userId: string, targetId: unkno
     }
   }
   return [...targets]
+}
+
+const haloInvitees = new Map<string, Set<string>>()
+async function notifyHaloEnded(roomId: string) {
+  const invitees = haloInvitees.get(roomId)
+  haloInvitees.delete(roomId)
+  for (const id of invitees ?? []) io.to(`user:${id}`).emit("halo-call-ended", { roomId })
 }
 
 export function initSocket(httpServer: HttpServer): Server {
@@ -174,13 +181,24 @@ export function initSocket(httpServer: HttpServer): Server {
 
     // Socket.IO does not await async listeners. Catch both malformed payload
     // exceptions and rejected ACL/database operations at the event boundary.
+    let haloLifecycle = Promise.resolve()
     const on = (event: string, handler: (data: any) => unknown) => {
-      socket.on(event, (data: unknown) => {
+      socket.on(event, (data: unknown, ack?: (result: unknown) => void) => {
         if (data === null || data === undefined || Array.isArray(data)) return
-        void Promise.resolve().then(() => handler(data)).catch((err: unknown) => {
-          if (!(err instanceof ApiError)) console.error(`[socket] ${event} failed:`, err)
-          socket.emit("operation-denied", { event, message: err instanceof ApiError ? err.message : "Operation failed" })
-        })
+        const run = async () => {
+          try {
+            const result = await handler(data)
+            if (typeof ack === "function") ack({ ok: true, ...(result && typeof result === "object" ? result : {}) })
+          } catch (err: unknown) {
+            if (!(err instanceof ApiError)) console.error(`[socket] ${event} failed:`, err)
+            const message = err instanceof ApiError ? err.message : "Operation failed"
+            socket.emit("operation-denied", { event, message })
+            if (typeof ack === "function") ack({ ok: false, message })
+          }
+        }
+        // A cancelled join cannot finish after its leave and strand a participant.
+        if (event === "halo-join" || event === "halo-leave") haloLifecycle = haloLifecycle.then(run)
+        else void run()
       })
     }
 
@@ -346,10 +364,14 @@ export function initSocket(httpServer: HttpServer): Server {
       if (typeof channelName !== "string" || !Array.isArray(targetUserIds) || targetUserIds.length > 100 ||
           !targetUserIds.every((id) => typeof id === "string" && id.trim())) return
       const canonicalRoom = await assertHaloAccess(roomId, userId)
+      if (!socket.rooms.has(canonicalRoom)) throw ApiError.forbidden("Join the call before inviting participants")
       const callerName = userName || "Someone"
       for (const targetId of new Set(targetUserIds)) {
         if (targetId === userId) continue
         if (!(await canAccessHalo(canonicalRoom, targetId))) continue
+        const invitees = haloInvitees.get(canonicalRoom) ?? new Set<string>()
+        invitees.add(targetId)
+        haloInvitees.set(canonicalRoom, invitees)
         io.to(`user:${targetId}`).emit("halo-incoming-call", {
           callerId: userId,
           callerName,
@@ -362,8 +384,33 @@ export function initSocket(httpServer: HttpServer): Server {
     on("halo-join", async ({ roomId }: { roomId: string }) => {
       const canonicalRoom = await assertHaloAccess(roomId, userId)
       const callerName = userName || "Unknown"
+      if (!socket.connected) throw ApiError.badRequest("Call connection closed")
+      if (socket.rooms.has(canonicalRoom)) return
+      // A user occupies one call seat; an older tab must release its devices.
+      for (const id of [...(io.sockets.adapter.rooms.get(canonicalRoom) ?? [])]) {
+        const other = io.sockets.sockets.get(id)
+        if (other && other.id !== socket.id && other.data.userId === userId) {
+          await other.leave(canonicalRoom)
+          other.to(canonicalRoom).emit("halo-user-left", { userId, roomId: canonicalRoom })
+          other.emit("halo-replaced")
+        }
+      }
+      for (const room of [...socket.rooms]) {
+        if (parseHaloRoom(room)) {
+          await socket.leave(room)
+          socket.to(room).emit("halo-user-left", { userId, roomId: room })
+        }
+      }
+      const peers = [...(io.sockets.adapter.rooms.get(canonicalRoom) ?? [])]
+        .map((id) => io.sockets.sockets.get(id))
+        .filter((peer) => peer && peer.data.userId !== userId)
+        .map((peer) => ({ userId: peer!.data.userId as string, userName: peer!.data.userName as string }))
+      const configuredLimit = Number(process.env.HALO_MAX_PARTICIPANTS ?? 8)
+      const limit = Number.isInteger(configuredLimit) && configuredLimit >= 2 && configuredLimit <= 12 ? configuredLimit : 8
+      if (peers.length >= limit) throw ApiError.badRequest(`This call has reached its limit of ${limit} participants`)
       await socket.join(canonicalRoom)
-      socket.to(canonicalRoom).emit("halo-user-joined", { userId, userName: callerName })
+      socket.to(canonicalRoom).emit("halo-user-joined", { userId, userName: callerName, roomId: canonicalRoom })
+      return { peers }
     })
 
     on("halo-leave", async ({ roomId }: { roomId: string }) => {
@@ -371,22 +418,34 @@ export function initSocket(httpServer: HttpServer): Server {
       // Cleanup must remain possible after expiry, deletion or ACL revocation.
       if (!room || !socket.rooms.has(room.roomId)) return
       await socket.leave(room.roomId)
-      socket.to(room.roomId).emit("halo-user-left", { userId })
+      socket.to(room.roomId).emit("halo-user-left", { userId, roomId: room.roomId })
+      if (!io.sockets.adapter.rooms.get(room.roomId)?.size) void notifyHaloEnded(room.roomId)
     })
 
-    on("halo-offer", async ({ to, offer }: { to: string; offer: any }) => {
-      const targets = await haloSignalTargets(socket, userId, to)
-      if (targets.length) io.to(targets).emit("halo-offer", { from: userId, fromName: userName || "Unknown", offer })
+    on("halo-offer", async ({ to, offer, roomId }: { to: string; offer: any; roomId: string }) => {
+      if (!offer || typeof offer !== "object" || JSON.stringify(offer).length > 131072) return
+      const targets = await haloSignalTargets(socket, userId, to, roomId)
+      if (targets.length) io.to(targets).emit("halo-offer", { from: userId, fromName: userName || "Unknown", offer, roomId })
     })
 
-    on("halo-answer", async ({ to, answer }: { to: string; answer: any }) => {
-      const targets = await haloSignalTargets(socket, userId, to)
-      if (targets.length) io.to(targets).emit("halo-answer", { from: userId, answer })
+    on("halo-answer", async ({ to, answer, roomId }: { to: string; answer: any; roomId: string }) => {
+      if (!answer || typeof answer !== "object" || JSON.stringify(answer).length > 131072) return
+      const targets = await haloSignalTargets(socket, userId, to, roomId)
+      if (targets.length) io.to(targets).emit("halo-answer", { from: userId, answer, roomId })
     })
 
-    on("halo-ice-candidate", async ({ to, candidate }: { to: string; candidate: any }) => {
-      const targets = await haloSignalTargets(socket, userId, to)
-      if (targets.length) io.to(targets).emit("halo-ice-candidate", { from: userId, candidate })
+    on("halo-ice-candidate", async ({ to, candidate, roomId }: { to: string; candidate: any; roomId: string }) => {
+      if (!candidate || typeof candidate !== "object" || JSON.stringify(candidate).length > 8192) return
+      const targets = await haloSignalTargets(socket, userId, to, roomId)
+      if (targets.length) io.to(targets).emit("halo-ice-candidate", { from: userId, candidate, roomId })
+    })
+
+    on("halo-media-state", async ({ to, roomId, cameraOn, screenOn, muted }: {
+      to: string; roomId: string; cameraOn: boolean; screenOn: boolean; muted: boolean
+    }) => {
+      if ([cameraOn, screenOn, muted].some((value) => typeof value !== "boolean")) return
+      const targets = await haloSignalTargets(socket, userId, to, roomId)
+      if (targets.length) io.to(targets).emit("halo-media-state", { from: userId, roomId, cameraOn, screenOn, muted })
     })
 
     // ─── Presence ──────────────────────────────────────────────────────
@@ -398,6 +457,15 @@ export function initSocket(httpServer: HttpServer): Server {
     })
 
     // ─── Disconnect ────────────────────────────────────────────────────
+
+    socket.on("disconnecting", () => {
+      for (const room of socket.rooms) {
+        if (!parseHaloRoom(room)) continue
+        socket.to(room).emit("halo-user-left", { userId, roomId: room })
+        const others = [...(io.sockets.adapter.rooms.get(room) ?? [])].filter((id) => id !== socket.id)
+        if (!others.length) void notifyHaloEnded(room)
+      }
+    })
 
     socket.on("disconnect", () => {
       const rooms = Array.from(socket.rooms)

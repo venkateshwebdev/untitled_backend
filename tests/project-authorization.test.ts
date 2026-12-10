@@ -231,6 +231,7 @@ class FakeSocket {
   handlers = new Map<string, (data: unknown) => unknown>()
   emitted: { event: string; data: any; room?: string }[] = []
   disconnected = false
+  get connected() { return !this.disconnected }
   broadcast = { emit() {} }
   on(event: string, handler: (data: unknown) => unknown) { this.handlers.set(event, handler) }
   emit(event: string, data: any) { this.emitted.push({ event, data }) }
@@ -338,6 +339,22 @@ test("Halo canonical IDs isolate same-name channels and conversations; legacy na
   assert.ok(s.rooms.has(`halo-channel:${hexId}`))
 })
 
+test("Halo admission is bounded and an unauthorized invite cannot ring a peer", async (t) => {
+  seedResource("channels", { type: "public", isArchived: false })
+  const roomId = `halo-channel:${resourceId}`
+  const ids = Array.from({ length: 8 }, (_, index) => `bounded-peer-${index}`)
+  for (const [index, id] of ids.entries()) io.sockets.sockets.set(id, { id, data: { userId: `other-${index}`, userName: "Peer" } } as any)
+  io.sockets.adapter.rooms.set(roomId, new Set(ids))
+  t.after(() => { for (const id of ids) io.sockets.sockets.delete(id); io.sockets.adapter.rooms.delete(roomId) })
+  const s = socket()
+  await s.send("halo-join", { roomId })
+  assert.equal(s.rooms.has(roomId), false)
+  assert.ok(s.emitted.some((event) => event.event === "operation-denied" && event.data.message.includes("8 participants")))
+  s.emitted.length = 0
+  await s.send("halo-call-invite", { roomId, channelName: "General", targetUserIds: ["peer"] })
+  assert.ok(s.emitted.some((event) => event.event === "operation-denied"))
+})
+
 test("Halo joins require exact resource ACL, project membership and active write access", async () => {
   const channel = seedResource("channels", { type: "private", isArchived: false, members: ["u", "peer"] })
   const conversation = seedResource("conversations", { participants: [{ userId: "u" }, { userId: "peer" }] })
@@ -388,6 +405,7 @@ test("Halo invites filter spoofed project-wide recipients to the exact private c
   const invite = { channelName: "Display only", targetUserIds: ["u", "peer", "peer", "bystander", "outsider", "viewer"] }
   for (const kind of ["channel", "conversation"]) {
     const roomId = `halo-${kind}:${resourceId}`
+    await s.send("halo-join", { roomId })
     emitted.length = 0
     await s.send("halo-call-invite", { ...invite, roomId })
     assert.deepEqual(emitted.map((event) => event.room), ["user:peer"])
@@ -405,6 +423,7 @@ test("Halo invites filter spoofed project-wide recipients to the exact private c
   // Public channel membership is project-wide in the existing channel model.
   channel.type = "public"
   channel.members = []
+  await s.send("halo-join", { roomId: `halo-channel:${resourceId}` })
   await s.send("halo-call-invite", { ...invite, roomId: `halo-channel:${resourceId}` })
   assert.deepEqual(emitted.map((event) => event.room), ["user:peer", "user:bystander"])
 })
@@ -437,7 +456,7 @@ test("Halo signaling only reaches sockets sharing the canonical room and recheck
     const s = socket()
     const signal = async () => {
       for (const event of ["halo-offer", "halo-answer", "halo-ice-candidate"]) {
-        await s.send(event, { to: "peer", offer: {}, answer: {}, candidate: {}, from: "spoofed" })
+        await s.send(event, { roomId, to: "peer", offer: {}, answer: {}, candidate: {}, from: "spoofed" })
       }
     }
     emitted.length = 0
@@ -499,7 +518,7 @@ test("Halo leave cleans joined rooms after expiry, ACL revocation or deletion wi
       await s.send("halo-leave", { roomId })
       assert.equal(s.rooms.has(roomId), false)
       assert.deepEqual(s.emitted.filter((event) => event.event === "halo-user-left"), [
-        { event: "halo-user-left", room: roomId, data: { userId: "u" } },
+        { event: "halo-user-left", room: roomId, data: { userId: "u", roomId } },
       ])
     }
   }

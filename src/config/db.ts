@@ -70,15 +70,15 @@ async function ensureIndexes(): Promise<void> {
         { background: true },
       ),
       messagesCollection().createIndex(
-        { channelId: 1, deletedAt: 1, createdAt: -1 },
+        { channelId: 1, threadId: 1, deletedAt: 1, createdAt: -1, _id: -1 },
         { background: true },
       ),
       messagesCollection().createIndex(
-        { conversationId: 1, deletedAt: 1, createdAt: -1 },
+        { conversationId: 1, threadId: 1, deletedAt: 1, createdAt: -1, _id: -1 },
         { background: true },
       ),
       messagesCollection().createIndex(
-        { threadId: 1, deletedAt: 1, createdAt: -1 },
+        { threadId: 1, deletedAt: 1, createdAt: -1, _id: -1 },
         { background: true },
       ),
       conversationsCollection().createIndex(
