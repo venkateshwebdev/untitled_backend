@@ -1,3 +1,4 @@
+import { authenticatedAwareness } from "./awareness.js"
 import type { Server, Socket } from "socket.io"
 import { isResourceId } from "../middleware/projectAccess.js"
 import { ApiError } from "../utils/apiError.js"
@@ -19,6 +20,9 @@ const toBytes = (value: unknown): Uint8Array | null =>
 
 /** Rechecks write access at most every few seconds per socket and document. */
 const writeChecks = new WeakMap<Socket, Map<string, number>>()
+export function clearCollabWriteCheck(socket: Socket, kind: CollabKind, documentId: string) {
+  writeChecks.get(socket)?.delete(collabRoom(documentId, kind))
+}
 async function assertCanWrite(socket: Socket, kind: CollabKind, documentId: string, userId: string) {
   const checks = writeChecks.get(socket) ?? new Map<string, number>()
   writeChecks.set(socket, checks)
@@ -47,6 +51,7 @@ export async function acceptAndBroadcast(
 
 export function registerCollabHandlers(io: Server, socket: Socket, userId: string) {
   /** Awareness client IDs per live room, so peers can drop this tab's cursor on leave. */
+  const presenceReadChecks = new Map<string, number>()
   const awarenessIds = new Map<string, { kind: CollabKind; documentId: string; clientId: number }>()
 
   const handle = (
@@ -74,12 +79,14 @@ export function registerCollabHandlers(io: Server, socket: Socket, userId: strin
   const leave = (room: string) => {
     const joined = awarenessIds.get(room)
     awarenessIds.delete(room)
+    presenceReadChecks.delete(room)
     void socket.leave(room)
     if (joined)
       socket.to(room).emit("collab:awareness-left", { kind: joined.kind, documentId: joined.documentId, clientIds: [joined.clientId] })
   }
 
   handle("collab:join", async (data, { kind, documentId, room }) => {
+    clearCollabWriteCheck(socket, kind, documentId)
     const schemaVersion = Number(data.schemaVersion)
     try {
       await assertCollabAccess(kind, documentId, userId)
@@ -91,7 +98,8 @@ export function registerCollabHandlers(io: Server, socket: Socket, userId: strin
     const state = await stateFor(documentId, toBytes(data.stateVector) ?? undefined, kind)
     if (!state) return { status: "needs-seed", canWrite }
     await socket.join(room)
-    if (Number.isSafeInteger(data.awarenessClientId))
+    presenceReadChecks.set(room, Date.now() + WRITE_CHECK_TTL_MS)
+    if (Number.isSafeInteger(data.awarenessClientId) && Number(data.awarenessClientId) >= 0 && Number(data.awarenessClientId) <= 0xffffffff)
       awarenessIds.set(room, { kind, documentId, clientId: data.awarenessClientId as number })
     // Existing participants re-announce their cursors so the newcomer sees everyone.
     socket.to(room).emit("collab:peer-joined", { kind, documentId })
@@ -125,7 +133,15 @@ export function registerCollabHandlers(io: Server, socket: Socket, userId: strin
   handle("collab:awareness", async (data, { kind, documentId, room }) => {
     const update = toBytes(data.update)
     if (!update || update.byteLength > AWARENESS_BYTES || !socket.rooms.has(room)) return { status: "ignored" }
-    socket.to(room).volatile.emit("collab:awareness", { kind, documentId, update })
+    const joined = awarenessIds.get(room)
+    if (!joined) return { status: "ignored" }
+    if ((presenceReadChecks.get(room) ?? 0) < Date.now()) {
+      try { await assertCollabAccess(kind, documentId, userId) } catch (error) { leave(room); throw error }
+      presenceReadChecks.set(room, Date.now() + WRITE_CHECK_TTL_MS)
+    }
+    const authenticated = authenticatedAwareness(update, joined.clientId, { id: userId, name: socket.data?.userName || userId })
+    if (!authenticated) return { status: "ignored" }
+    socket.to(room).volatile.emit("collab:awareness", { kind, documentId, update: authenticated })
     return { status: "ok" }
   })
 

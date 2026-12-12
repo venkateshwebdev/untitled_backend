@@ -1,7 +1,8 @@
 import * as Y from "yjs"
 import { createHash } from "node:crypto"
-import { Binary, ObjectId, type Document } from "mongodb"
+import { Binary, ObjectId, type Document, type ClientSession } from "mongodb"
 import { getDB, withTransaction } from "../config/db.js"
+import { ApiError } from "../utils/apiError.js"
 
 /*
  * Live BlockNote collaboration: one authoritative Yjs document per notebook or
@@ -16,10 +17,10 @@ import { getDB, withTransaction } from "../config/db.js"
  */
 
 export const NOTEBOOK_FRAGMENT = "document-store"
-export type CollabKind = "notebook" | "task"
-export const isCollabKind = (value: unknown): value is CollabKind => value === "notebook" || value === "task"
+export type CollabKind = "notebook" | "task" | "design" | "workflow"
+export const isCollabKind = (value: unknown): value is CollabKind => value === "notebook" || value === "task" || value === "design" || value === "workflow"
 /** Storage and room key. Notebooks keep their bare ID, which existing data uses. */
-export const collabKey = (kind: CollabKind, id: string) => (kind === "task" ? `task:${id}` : id)
+export const collabKey = (kind: CollabKind, id: string) => (kind === "notebook" ? id : `${kind}:${id}`)
 /** Data-URL images are still stored inline, so single updates can be large. Base64 over HTTP must fit the 10 MB body limit. */
 export const MAX_UPDATE_BYTES = 7 * 1024 * 1024
 const CHECKPOINT_PART_BYTES = 4 * 1024 * 1024
@@ -69,6 +70,49 @@ function withLock<T>(documentId: string, work: () => Promise<T>): Promise<T> {
 const bytes = (value: unknown) => (value instanceof Binary ? value.buffer : (value as Uint8Array))
 const sha256 = (update: Uint8Array) => createHash("sha256").update(update).digest("hex")
 
+/** Transactional native-editor command bridge. Work happens on a fresh clone,
+ * never the shared cache. Receipt/audit and this log append share one session.
+ * Unique sequence indexes also fence writers in another API process. */
+export function withCollabCommand<T>(id: string, kind: CollabKind, work: (state: {
+  doc: Y.Doc; seq: number; schemaVersion: number; reset: () => void;
+  persist: (session: ClientSession, actorId: string, operationId: string) => Promise<{ seq: number; update: Uint8Array }>;
+}) => Promise<T>) {
+  const key = collabKey(kind, id)
+  return withLock(key, async () => {
+    const original = await load(key)
+    let doc = new Y.Doc()
+    let touched = false
+    if (original) Y.applyUpdate(doc, Y.encodeStateAsUpdate(original.doc))
+    const vector = Y.encodeStateVector(doc)
+    const seq = original?.seq ?? 0
+    try {
+      if (doc.store.pendingDs || doc.store.pendingStructs) throw ApiError.conflict("Live document dependencies are incomplete")
+      return await work({ get doc() { return doc }, seq, schemaVersion: original?.schemaVersion ?? 1,
+        reset: () => { doc.destroy(); doc = new Y.Doc(); if (original) Y.applyUpdate(doc, Y.encodeStateAsUpdate(original.doc)) },
+        persist: async (session, actorId, operationId) => {
+          touched = true
+          const update = Y.encodeStateAsUpdate(doc, vector)
+          if (update.byteLength > MAX_UPDATE_BYTES) throw ApiError.badRequest("Document change exceeds the collaboration limit")
+          const now = new Date().toISOString()
+          if (!original) await meta().insertOne({ _id: key as unknown as Document["_id"], schemaVersion: 1, checkpointSeq: 0, checkpointVersion: 0, checkpointParts: 0, seededBy: actorId, createdAt: now }, { session })
+          await updates().insertOne({ documentId: key, seq: seq + 1, operationId, hash: sha256(update), userId: actorId, update: new Binary(update), createdAt: now }, { session })
+          await getDB().collection(kind === "task" ? "tasks" : "documents").updateOne({ _id: new ObjectId(id), deletedAt: null }, { $set: kind === "task" ? { "descriptionCollab.enabled": true, "descriptionCollab.since": now } : { "collab.enabled": true, "collab.since": now } }, { session })
+          return { seq: seq + 1, update }
+        },
+      })
+    } catch (error) {
+      if ((error as { code?: number }).code === 11000) throw ApiError.conflict("Document content changed. Read the current sequence and retry")
+      throw error
+    } finally {
+      // Also discard after an ambiguous transaction outcome; replay rebuilds
+      // durable state and checks the command receipt before changing anything.
+      if (touched) evict(key)
+      original?.doc.destroy()
+      doc.destroy()
+    }
+  })
+}
+
 async function load(documentId: string): Promise<Entry | null> {
   const record = await meta().findOne({ _id: documentId as unknown as Document["_id"] })
   if (!record) return null
@@ -116,7 +160,7 @@ type Check = { ok: true; empty: boolean } | { ok: false; code: "SCHEMA_INVALID" 
  * fragment, contiguous per client, and every referenced item exists either on
  * the server or earlier in this update.
  */
-export function checkUpdate(update: Uint8Array, known: Map<number, number>): Check {
+export function checkUpdate(update: Uint8Array, known: Map<number, number>, kind: CollabKind = "notebook"): Check {
   let decoded: ReturnType<typeof Y.decodeUpdate>
   try {
     decoded = Y.decodeUpdate(update)
@@ -127,7 +171,7 @@ export function checkUpdate(update: Uint8Array, known: Map<number, number>): Che
   for (const struct of decoded.structs) {
     if (!(struct instanceof Y.Item)) continue
     const parent = struct.parent as unknown
-    if (typeof parent === "string" && parent !== NOTEBOOK_FRAGMENT)
+    if (typeof parent === "string" && parent !== (kind === "design" || kind === "workflow" ? "scene" : NOTEBOOK_FRAGMENT))
       return { ok: false, code: "SCHEMA_INVALID", reason: "Update writes outside the shared document" }
     if (struct.content.constructor.name === "ContentDoc")
       return { ok: false, code: "SCHEMA_INVALID", reason: "Embedded documents are not supported" }
@@ -190,7 +234,7 @@ export function submitUpdate(input: {
     if (schemaVersion < entry.schemaVersion)
       return { status: "rejected", code: "UPGRADE_REQUIRED", reason: "Refresh to keep editing" }
 
-    const check = checkUpdate(update, Y.decodeStateVector(Y.encodeStateVector(entry.doc)))
+    const check = checkUpdate(update, Y.decodeStateVector(Y.encodeStateVector(entry.doc)), input.kind ?? "notebook")
     if (!check.ok)
       return check.code === "DEPENDENCY_MISSING"
         ? { status: "retryable", code: "DEPENDENCY_MISSING", reason: check.reason }
@@ -241,7 +285,7 @@ export async function seedDocument(input: {
   const kind = input.kind ?? "notebook"
   const documentId = collabKey(kind, input.documentId)
   if (update.byteLength > MAX_UPDATE_BYTES) return { status: "rejected", reason: "Content is too large for live editing" }
-  const check = checkUpdate(update, new Map())
+  const check = checkUpdate(update, new Map(), kind)
   if (!check.ok || check.empty) return { status: "rejected", reason: check.ok ? "Seed is empty" : check.reason }
   return withLock(documentId, async () => {
     const now = new Date().toISOString()

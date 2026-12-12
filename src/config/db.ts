@@ -48,6 +48,21 @@ export async function withTransaction<T>(work: (session: ClientSession) => Promi
 async function ensureIndexes(): Promise<void> {
   try {
     await Promise.all([
+      // Immutable-ID cursors used by the MCP read service.
+      projectsCollection().createIndex({ "members.userId": 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("tasks").createIndex({ projectId: 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("task_comments").createIndex({ taskId: 1, projectId: 1, deletedAt: 1, _id: -1 }),
+      getDB().collection("documents").createIndex({ projectId: 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("channels").createIndex({ projectId: 1, isArchived: 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("conversations").createIndex({ projectId: 1, "participants.userId": 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("messages").createIndex({ channelId: 1, threadId: 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("messages").createIndex({ conversationId: 1, threadId: 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("deliverables").createIndex({ projectId: 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("calendar_events").createIndex({ projectId: 1, deletedAt: 1, _id: 1 }),
+      getDB().collection("halo_transcripts").createIndex({ roomId: 1, sessionId: 1, groupId: 1, _id: 1 }),
+      getDB().collection("halo_meeting_chat").createIndex({ roomId: 1, sessionId: 1, groupId: 1, _id: 1 }),
+      getDB().collection("halo_transcripts").createIndex({ roomId: 1, sessionId: 1, groupId: 1, createdAt: -1, _id: -1 }),
+      getDB().collection("halo_meeting_chat").createIndex({ roomId: 1, sessionId: 1, groupId: 1, createdAt: -1, _id: -1 }),
       getDB().collection("deliverables").createIndex({ projectId: 1, updatedAt: -1 }),
       getDB().collection("calendar_events").createIndex(
         { projectId: 1, deletedAt: 1, searchStart: 1, searchEnd: 1 },

@@ -1,3 +1,5 @@
+import { ObjectId } from "mongodb"
+import { getDB } from "../config/db.js"
 import type { Request, Response } from "express"
 import { getIO } from "../config/socket.js"
 import { validateObjectId } from "../middleware/validate.js"
@@ -8,7 +10,7 @@ import { seedDocument, stateFor, type CollabKind } from "../collab/notebookColla
 import { acceptAndBroadcast } from "../collab/socketHandlers.js"
 
 /*
- * HTTP side of live editing (notebooks and task descriptions), for payloads too
+ * HTTP side of live editing (native documents and task descriptions), for payloads too
  * large for a socket message (initial conversion, pasted images, large catch-up
  * states). Uses the same acceptance service and broadcast as the socket path.
  */
@@ -73,9 +75,15 @@ const submit = (kind: CollabKind) => async (req: Request, res: Response) => {
   return ApiResponse.success(res, result)
 }
 
-export const getCollabState = getState("notebook")
-export const seedCollab = seed("notebook")
-export const submitCollabUpdate = submit("notebook")
+const documentHandler = (factory: (kind: CollabKind) => (req: Request, res: Response) => Promise<unknown>) => async (req: Request, res: Response) => {
+  validateObjectId(req.params.id, "document ID")
+  const document = await getDB().collection("documents").findOne({ _id: new ObjectId(req.params.id), deletedAt: null }, { projection: { type: 1 } })
+  if (!document || !["notebook", "design", "workflow"].includes(document.type)) throw ApiError.notFound("Document not found")
+  return factory(document.type)(req, res)
+}
+export const getCollabState = documentHandler(getState)
+export const seedCollab = documentHandler(seed)
+export const submitCollabUpdate = documentHandler(submit)
 export const getTaskCollabState = getState("task")
 export const seedTaskCollab = seed("task")
 export const submitTaskCollabUpdate = submit("task")

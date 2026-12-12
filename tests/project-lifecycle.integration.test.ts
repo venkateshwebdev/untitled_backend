@@ -3,10 +3,10 @@ import { createServer } from "node:http"
 import { after, before, beforeEach, test } from "node:test"
 import type { Request, Response } from "express"
 import { ObjectId } from "mongodb"
-import { MongoMemoryServer } from "mongodb-memory-server"
+import { MongoMemoryReplSet } from "mongodb-memory-server"
 
 // Always use a disposable local server, never the application's configured DB.
-const mongo = await MongoMemoryServer.create()
+const mongo = await MongoMemoryReplSet.create({ replSet: { count: 1 } })
 process.env.MONGODB_URI = mongo.getUri("project-lifecycle-tests")
 process.env.NODE_ENV = "test"
 process.env.INTERNAL_API_SECRET = "isolated-test-secret"
@@ -19,7 +19,7 @@ const io = initSocket(createServer())
 before(async () => { await connectDB() })
 after(async () => { io.close(); await disconnectDB(); await mongo.stop() })
 beforeEach(async () => {
-  for (const name of ["projects", "channels", "invitations", "deliverables", "automations"]) await getDB().collection(name).deleteMany({})
+  for (const name of ["projects", "channels", "invitations", "deliverables", "automations", "command_receipts", "audit_events"]) await getDB().collection(name).deleteMany({})
 })
 
 const owner = { id: "owner", name: "Client Owner", email: "owner@example.test", image: null }

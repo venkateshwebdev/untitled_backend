@@ -457,6 +457,7 @@ async function executeUpdateTaskStatus(
     { _id: new ObjectId(targetTaskId), projectId: event.projectId, deletedAt: null },
     {
       $set: updates,
+      $inc: { revision: 1 },
       $push: {
         activity: {
           $each: [{
@@ -505,9 +506,11 @@ async function executeAutoAssignTask(
     {
       $set: {
         assigneeId: userId,
-        assigneeName: userName ?? null,
+        assigneeName: project.members?.find(member => member.userId === userId)?.name ?? null,
+        assigneeAvatar: project.members?.find(member => member.userId === userId)?.avatar ?? null,
         updatedAt: now,
       },
+      $inc: { revision: 1 },
       $push: {
         activity: {
           $each: [{

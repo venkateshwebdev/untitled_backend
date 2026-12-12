@@ -1,3 +1,6 @@
+import { randomUUID } from "node:crypto"
+import { executeTaskCommand, listTaskComments, presentTask, previewTaskCommand } from "../commands/task.js"
+import { publishTaskResult } from "../commands/taskEffects.js"
 import { Request, Response } from "express"
 import { ObjectId, type Document } from "mongodb"
 import { getDB } from "../config/db.js"
@@ -36,103 +39,11 @@ async function assertProjectMembership(projectId: string, userId: string) {
 // ─── Tasks ──────────────────────────────────────────────────────────────────────
 
 export async function createTask(req: Request, res: Response) {
-  const {
-    projectId, title, description, status, priority, assigneeId, assigneeName,
-    assigneeAvatar, labelIds, cycleId, dueDate, estimate, parentId, sortOrder,
-  } = req.body
-
-  if (!projectId || !title) {
-    throw ApiError.badRequest("projectId and title are required")
-  }
-
-  if (!ObjectId.isValid(projectId)) {
-    throw ApiError.badRequest("Invalid project ID")
-  }
-  const project = await getDB().collection("projects").findOneAndUpdate(
-    {
-      _id: new ObjectId(projectId),
-      deletedAt: null,
-      "members.userId": req.user.id,
-    },
-    { $inc: { taskSequence: 1 } },
-    { returnDocument: "after" },
-  )
-
-  if (!project) throw ApiError.notFound("Project not found or no access")
-
-  const seq = project.taskSequence ?? 1
-  const prefix = project.taskPrefix || project.identifier || "TSK"
-  const identifier = `${prefix}-${seq}`
-
-  const now = new Date().toISOString()
-
-  const task: Record<string, unknown> = {
-    projectId,
-    identifier,
-    title: title.trim(),
-    description: description ?? null,
-    status: status ?? "backlog",
-    priority: priority ?? "none",
-    assigneeId: assigneeId ?? null,
-    assigneeName: assigneeName ?? null,
-    assigneeAvatar: assigneeAvatar ?? null,
-    labelIds: labelIds ?? [],
-    cycleId: cycleId ?? null,
-    dueDate: dueDate ?? null,
-    estimate: estimate ?? null,
-    parentId: parentId ?? null,
-    starred: false,
-    sortOrder: sortOrder ?? Date.now(),
-    creatorId: req.user.id,
-    creatorName: req.user.name,
-    subscriberIds: [req.user.id],
-    comments: [],
-    activity: [
-      { userId: req.user.id, userName: req.user.name, action: "created", timestamp: now },
-    ],
-    createdAt: now,
-    updatedAt: now,
-    completedAt: null,
-    cancelledAt: null,
-    deletedAt: null,
-  }
-
-  const result = await tasksCollection().insertOne(task)
-  const created = { ...task, _id: result.insertedId.toString() }
-
-  const io = getIO()
-  io.to(`project:${projectId}`).emit("task-created", created)
-  io.to(`task-board:${projectId}`).emit("task-created", created)
-
-  processEvent({
-    type: "task-created",
-    projectId,
-    data: { task: created, project: { name: project.name, identifier: project.identifier } },
-    userId: req.user.id,
-    userName: req.user.name,
-  }).catch((err) => console.error("[automation] task-created error:", err))
-
-  if (task.priority === "urgent") {
-    processEvent({
-      type: "task-priority-urgent",
-      projectId,
-      data: { task: created, project: { name: project.name, identifier: project.identifier } },
-      userId: req.user.id,
-      userName: req.user.name,
-    }).catch((err) => console.error("[automation] task-priority-urgent error:", err))
-  }
-
-  if (Array.isArray(labelIds) && labelIds.length > 0) {
-    processEvent({
-      type: "task-label-match",
-      projectId,
-      data: { task: created, project: { name: project.name, identifier: project.identifier } },
-      userId: req.user.id,
-      userName: req.user.name,
-    }).catch((err) => console.error("[automation] task-label-match error:", err))
-  }
-
-  return ApiResponse.created(res, created)
+  const { projectId, operationId = randomUUID(), assigneeName: _name, assigneeAvatar: _avatar, ...fields } = req.body
+  const result = await executeTaskCommand({ type: "task.create", projectId, operationId, fields }, req.user)
+  await publishTaskResult(result, req.user)
+  const stored = await tasksCollection().findOne({ _id: new ObjectId(result.task._id), projectId })
+  return ApiResponse.created(res, presentTask(stored ?? result.task))
 }
 
 export async function getTasks(req: Request, res: Response) {
@@ -174,7 +85,7 @@ export async function getTasks(req: Request, res: Response) {
     .limit(500)
     .toArray()
 
-  const data = tasks.map((t) => ({ ...t, _id: t._id.toString() }))
+  const data = tasks.map(presentTask)
   return ApiResponse.success(res, { data })
 }
 
@@ -190,166 +101,36 @@ export async function getTask(req: Request, res: Response) {
   if (!task) throw ApiError.notFound("Task not found")
   await assertProjectMembership(task.projectId, req.user.id)
 
-  return ApiResponse.success(res, { ...task, _id: task._id.toString() })
+  return ApiResponse.success(res, presentTask(task))
 }
 
 export async function updateTask(req: Request, res: Response) {
-  const { id } = req.params
-  validateObjectId(id, "task ID")
-
-  const task = await tasksCollection().findOne({
-    _id: new ObjectId(id),
-    deletedAt: null,
-  })
-
+  validateObjectId(req.params.id, "task ID")
+  const task = await tasksCollection().findOne({ _id: new ObjectId(req.params.id), deletedAt: null })
   if (!task) throw ApiError.notFound("Task not found")
-  await assertProjectMembership(task.projectId, req.user.id)
+  const { operationId = randomUUID(), revision = task.revision ?? 0, assigneeName: _name, assigneeAvatar: _avatar, ...changes } = req.body
+  const result = await executeTaskCommand({ type: "task.update", projectId: task.projectId, id: req.params.id, revision, operationId, changes }, req.user, true)
+  await publishTaskResult(result, req.user)
+  const stored = await tasksCollection().findOne({ _id: new ObjectId(result.task._id), projectId: task.projectId })
+  return ApiResponse.success(res, presentTask(stored ?? result.task))
+}
 
-  const allowedFields = [
-    "title", "description", "status", "priority", "assigneeId",
-    "assigneeName", "assigneeAvatar", "labelIds", "cycleId",
-    "dueDate", "estimate", "parentId", "sortOrder", "starred",
-  ]
+export async function getTaskComments(req: Request, res: Response) {
+  const after = req.query.after as string | undefined
+  const limit = req.query.limit === undefined ? 25 : Number(req.query.limit)
+  return ApiResponse.success(res, await listTaskComments(req.params.id, req.user.id, after, limit))
+}
 
-  // Live descriptions sync through the collaboration log; `description` is a
-  // derived snapshot. Only one at least as new as the stored one may replace it,
-  // and outdated tabs (no descriptionSeq) are refused.
-  const liveDescription = req.body.description !== undefined && !!task.descriptionCollab?.enabled
-  const descriptionSeq = req.body.descriptionSeq
-  if (liveDescription && (!Number.isSafeInteger(descriptionSeq) || descriptionSeq < 0)) {
-    throw ApiError.conflict("This description now uses live editing. Refresh the page to keep editing.")
-  }
-
-  const now = new Date().toISOString()
-  const updates: Record<string, unknown> = { updatedAt: now }
-  const activityEntries: any[] = []
-
-  for (const field of allowedFields) {
-    if (field === "description" && liveDescription) continue
-    if (req.body[field] !== undefined) {
-      const oldVal = task[field]
-      const newVal = req.body[field]
-      updates[field] = newVal
-
-      if (field === "sortOrder") continue
-
-      let changed = false
-      if (typeof oldVal === "object" && oldVal !== null || typeof newVal === "object" && newVal !== null) {
-        changed = JSON.stringify(oldVal) !== JSON.stringify(newVal)
-      } else {
-        changed = oldVal !== newVal
-      }
-
-      if (changed) {
-        activityEntries.push({
-          userId: req.user.id,
-          userName: req.user.name,
-          action: "updated",
-          field,
-          from: field === "description" ? "(description)" : oldVal,
-          to: field === "description" ? "(description)" : newVal,
-          timestamp: now,
-        })
-      }
-    }
-  }
-
-  if (updates.status === "done" && task.status !== "done") {
-    updates.completedAt = now
-  } else if (updates.status && updates.status !== "done") {
-    updates.completedAt = null
-  }
-
-  if (updates.status === "cancelled" && task.status !== "cancelled") {
-    updates.cancelledAt = now
-  } else if (updates.status && updates.status !== "cancelled") {
-    updates.cancelledAt = null
-  }
-
-  const updateOps: Record<string, any> = { $set: updates }
-  if (activityEntries.length > 0) {
-    updateOps.$push = { activity: { $each: activityEntries, $slice: -100 } }
-  }
-
-  await tasksCollection().updateOne({ _id: new ObjectId(id) }, updateOps)
-
-  if (liveDescription) {
-    const description = req.body.description
-    const entry = {
-      userId: req.user.id, userName: req.user.name, action: "updated", field: "description",
-      from: "(description)", to: "(description)", timestamp: now,
-    }
-    const changed = JSON.stringify(task.description) !== JSON.stringify(description)
-    const result = await tasksCollection().updateOne(
-      {
-        _id: new ObjectId(id),
-        $or: [
-          { "descriptionCollab.snapshotSeq": { $exists: false } },
-          { "descriptionCollab.snapshotSeq": { $lte: descriptionSeq } },
-        ],
-      },
-      {
-        $set: { description, "descriptionCollab.snapshotSeq": descriptionSeq },
-        ...(changed ? { $push: { activity: { $each: [entry], $slice: -100 } } } : {}),
-      } as Document,
-    )
-    // An older snapshot than the stored one is simply not applied.
-    if (result.matchedCount) {
-      updates.description = description
-      if (changed) activityEntries.push(entry)
-    }
-  }
-
-  const updated = { ...task, ...updates, _id: id, activity: [...(task.activity ?? []), ...activityEntries] }
-
-  const io = getIO()
-  const taskUpdatePayload = { taskId: id, updates, updatedBy: req.user.id }
-  io.to(`project:${task.projectId}`).emit("task-updated", taskUpdatePayload)
-  io.to(`task-board:${task.projectId}`).emit("task-updated", taskUpdatePayload)
-
-  const automationTaskData = { ...updated, _id: id }
-
-  if (req.body.status !== undefined && req.body.status !== task.status) {
-    processEvent({
-      type: "task-status-changed",
-      projectId: task.projectId,
-      data: { task: automationTaskData, oldStatus: task.status, newStatus: req.body.status },
-      userId: req.user.id,
-      userName: req.user.name,
-    }).catch((err) => console.error("[automation] task-status-changed error:", err))
-  }
-
-  if (req.body.assigneeId !== undefined && req.body.assigneeId !== task.assigneeId && req.body.assigneeId) {
-    processEvent({
-      type: "task-assigned",
-      projectId: task.projectId,
-      data: { task: automationTaskData },
-      userId: req.user.id,
-      userName: req.user.name,
-    }).catch((err) => console.error("[automation] task-assigned error:", err))
-  }
-
-  if (req.body.priority === "urgent" && task.priority !== "urgent") {
-    processEvent({
-      type: "task-priority-urgent",
-      projectId: task.projectId,
-      data: { task: automationTaskData },
-      userId: req.user.id,
-      userName: req.user.name,
-    }).catch((err) => console.error("[automation] task-priority-urgent error:", err))
-  }
-
-  if (req.body.labelIds !== undefined && JSON.stringify(req.body.labelIds) !== JSON.stringify(task.labelIds)) {
-    processEvent({
-      type: "task-label-match",
-      projectId: task.projectId,
-      data: { task: automationTaskData },
-      userId: req.user.id,
-      userName: req.user.name,
-    }).catch((err) => console.error("[automation] task-label-match error:", err))
-  }
-
-  return ApiResponse.success(res, updated)
+export async function changeTaskComment(req: Request, res: Response) {
+  validateObjectId(req.params.id, "task ID")
+  const task = await tasksCollection().findOne({ _id: new ObjectId(req.params.id), deletedAt: null })
+  if (!task) throw ApiError.notFound("Task not found")
+  const type = req.method === "POST" ? "task.comment.create" : req.method === "DELETE" ? "task.comment.delete" : "task.comment.update"
+  const { operationId = randomUUID(), content, revision } = req.body
+  const result = await executeTaskCommand({ type, projectId: task.projectId, id: req.params.id, operationId,
+    ...(req.params.commentId ? { commentId: req.params.commentId, revision } : {}), ...(type !== "task.comment.delete" ? { content } : {}) }, req.user)
+  await publishTaskResult(result, req.user)
+  return ApiResponse.success(res, { comment: result.comment, replayed: result.replayed, receiptId: result.receiptId })
 }
 
 export async function deleteTask(req: Request, res: Response) {
@@ -367,7 +148,7 @@ export async function deleteTask(req: Request, res: Response) {
   const now = new Date().toISOString()
   await tasksCollection().updateOne(
     { _id: new ObjectId(id) },
-    { $set: { deletedAt: now } },
+    { $set: { deletedAt: now }, $inc: { revision: 1 } },
   )
 
   const io = getIO()
@@ -386,8 +167,7 @@ export async function bulkUpdateTasks(req: Request, res: Response) {
   }
 
   const allowedFields = [
-    "status", "priority", "assigneeId", "assigneeName",
-    "assigneeAvatar", "labelIds", "cycleId", "dueDate",
+    "status", "priority", "assigneeId", "labelIds", "cycleId", "dueDate",
   ]
 
   const now = new Date().toISOString()
@@ -399,8 +179,10 @@ export async function bulkUpdateTasks(req: Request, res: Response) {
     }
   }
 
-  if (updates.status === "done") updates.completedAt = now
-  if (updates.status === "cancelled") updates.cancelledAt = now
+  if (updates.status) {
+    updates.completedAt = updates.status === "done" ? now : null
+    updates.cancelledAt = updates.status === "cancelled" ? now : null
+  }
 
   for (const id of taskIds) {
     if (!ObjectId.isValid(id)) {
@@ -423,10 +205,19 @@ export async function bulkUpdateTasks(req: Request, res: Response) {
   }
   const projectId = projectIds[0]
   await assertProjectMembership(projectId, req.user.id)
+  if (tasksBeforeUpdate.length !== new Set(taskIds).size) throw ApiError.notFound("Task not found")
+  for (const task of tasksBeforeUpdate) {
+    const { assigneeName: _name, assigneeAvatar: _avatar, ...changes } = bulkUpdates
+    const preview = await previewTaskCommand({ type: "task.update", projectId, id: task._id.toString(), revision: task.revision ?? 0, operationId: randomUUID(), changes }, req.user)
+    if (preview.after && changes.assigneeId !== undefined) {
+      updates.assigneeName = preview.after.assigneeName
+      updates.assigneeAvatar = preview.after.assigneeAvatar
+    }
+  }
 
   await tasksCollection().updateMany(
     { _id: { $in: objectIds }, deletedAt: null },
-    { $set: updates },
+    { $set: updates, $inc: { revision: 1 } },
   )
 
   if (projectId) {
@@ -564,7 +355,7 @@ export async function deleteLabel(req: Request, res: Response) {
 
   await tasksCollection().updateMany(
     { labelIds: id },
-    { $pull: { labelIds: id } as any },
+    { $pull: { labelIds: id } as any, $inc: { revision: 1 } },
   )
 
   const io = getIO()
@@ -662,7 +453,7 @@ export async function deleteCycle(req: Request, res: Response) {
 
   await tasksCollection().updateMany(
     { cycleId: id },
-    { $set: { cycleId: null } },
+    { $set: { cycleId: null }, $inc: { revision: 1 } },
   )
 
   const io = getIO()

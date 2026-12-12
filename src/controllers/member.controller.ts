@@ -198,6 +198,7 @@ async function applyRemoval(
           assigneeAvatar: reassign ? recipient.avatar ?? null : null,
           updatedAt: now,
         },
+        $inc: { revision: 1 },
         $push: {
           activity: {
             $each: [{

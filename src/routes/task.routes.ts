@@ -2,6 +2,8 @@ import { Router } from "express"
 import { asyncHandler } from "../utils/asyncHandler.js"
 import {
   createTask,
+  getTaskComments,
+  changeTaskComment,
   getTasks,
   getTask,
   updateTask,
@@ -37,6 +39,11 @@ router.delete("/cycles/:id", asyncHandler(deleteCycle))
 router.get("/:id/collab/state", asyncHandler(getTaskCollabState))
 router.post("/:id/collab/seed", asyncHandler(seedTaskCollab))
 router.post("/:id/collab/updates", asyncHandler(submitTaskCollabUpdate))
+
+router.get("/:id/comments", asyncHandler(getTaskComments))
+router.post("/:id/comments", asyncHandler(changeTaskComment))
+router.patch("/:id/comments/:commentId", asyncHandler(changeTaskComment))
+router.delete("/:id/comments/:commentId", asyncHandler(changeTaskComment))
 
 router.get("/:id", asyncHandler(getTask))
 router.patch("/:id", asyncHandler(updateTask))

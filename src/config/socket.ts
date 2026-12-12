@@ -6,6 +6,7 @@ import { allowInsecureDevAuth, verifySocketToken } from "../middleware/auth.js"
 import { assertActiveProject, assertProjectRole, isResourceId } from "../middleware/projectAccess.js"
 import { ApiError } from "../utils/apiError.js"
 import { assertDocumentAccess } from "../utils/documentAccess.js"
+import { requestMeetingAdmission, joinedMeeting, leftMeeting, leaveAllMeetings, registerMeetingHandlers, sameMeetingGroup, sharingAllowed } from "../halo/meetings.js"
 import { registerCollabHandlers } from "../collab/socketHandlers.js"
 
 let io: Server
@@ -101,7 +102,7 @@ async function haloSignalTargets(socket: Socket, userId: string, targetId: unkno
   if (typeof targetId !== "string" || !targetId.trim() || targetId === userId) return []
   const targets = new Set<string>()
   for (const room of socket.rooms) {
-    if (room !== roomId || !parseHaloRoom(room)) continue
+    if (room !== roomId || !parseHaloRoom(room) || !sameMeetingGroup(room, userId, targetId)) continue
     await assertHaloAccess(room, userId)
     if (!(await canAccessHalo(room, targetId))) continue
     const peers = io.sockets.adapter.rooms.get(room)
@@ -244,6 +245,7 @@ export function initSocket(httpServer: HttpServer): Server {
 
     // ─── Live notebook collaboration (Yjs) ──────────────────────────────
     registerCollabHandlers(io, socket, userId)
+    registerMeetingHandlers(io, socket, userId, assertHaloAccess)
 
     // ─── Document collaboration rooms ──────────────────────────────────
 
@@ -342,7 +344,7 @@ export function initSocket(httpServer: HttpServer): Server {
           : `conversation:${data.conversationId}`
       if (!room.includes(":") || room.endsWith(":undefined")) return
       if (!socket.rooms.has(room)) return
-      socket.to(room).emit("user-typing", { channelId: data.channelId, conversationId: data.conversationId, threadId: data.threadId, userId })
+      socket.to(room).emit("user-typing", { channelId: data.channelId, conversationId: data.conversationId, threadId: data.threadId, userId, userName: socket.data.userName })
     })
 
     on("stop-typing", async (data: { channelId?: string; conversationId?: string; threadId?: string }) => {
@@ -381,11 +383,13 @@ export function initSocket(httpServer: HttpServer): Server {
       }
     })
 
-    on("halo-join", async ({ roomId }: { roomId: string }) => {
+    on("halo-join", async ({ roomId, protocolVersion, resume }: { roomId: string; protocolVersion?: number; resume?: { sessionId: string; groupId: string | null } }) => {
+      socket.data.haloProtocolVersion = protocolVersion === 2 ? 2 : 1
       const canonicalRoom = await assertHaloAccess(roomId, userId)
       const callerName = userName || "Unknown"
       if (!socket.connected) throw ApiError.badRequest("Call connection closed")
       if (socket.rooms.has(canonicalRoom)) return
+      if (requestMeetingAdmission(io, socket, canonicalRoom, userId, callerName, resume) === "waiting") return { admission: "waiting" }
       // A user occupies one call seat; an older tab must release its devices.
       for (const id of [...(io.sockets.adapter.rooms.get(canonicalRoom) ?? [])]) {
         const other = io.sockets.sockets.get(id)
@@ -398,25 +402,35 @@ export function initSocket(httpServer: HttpServer): Server {
       for (const room of [...socket.rooms]) {
         if (parseHaloRoom(room)) {
           await socket.leave(room)
+          leftMeeting(io, socket, room, userId)
           socket.to(room).emit("halo-user-left", { userId, roomId: room })
         }
       }
       const peers = [...(io.sockets.adapter.rooms.get(canonicalRoom) ?? [])]
         .map((id) => io.sockets.sockets.get(id))
         .filter((peer) => peer && peer.data.userId !== userId)
-        .map((peer) => ({ userId: peer!.data.userId as string, userName: peer!.data.userName as string }))
+        .map((peer) => ({ userId: peer!.data.userId as string, userName: peer!.data.userName as string, socketId: peer!.id }))
       const configuredLimit = Number(process.env.HALO_MAX_PARTICIPANTS ?? 8)
       const limit = Number.isInteger(configuredLimit) && configuredLimit >= 2 && configuredLimit <= 12 ? configuredLimit : 8
       if (peers.length >= limit) throw ApiError.badRequest(`This call has reached its limit of ${limit} participants`)
       await socket.join(canonicalRoom)
-      socket.to(canonicalRoom).emit("halo-user-joined", { userId, userName: callerName, roomId: canonicalRoom })
-      return { peers }
+      joinedMeeting(io, socket, canonicalRoom, userId, callerName)
+      if (peers.every((peer) => sameMeetingGroup(canonicalRoom, userId, peer.userId))) {
+        socket.to(canonicalRoom).emit("halo-user-joined", { userId, userName: callerName, roomId: canonicalRoom })
+      } else {
+        for (const peer of peers) if (sameMeetingGroup(canonicalRoom, userId, peer.userId)) {
+          io.to(peer.socketId).emit("halo-user-joined", { userId, userName: callerName, roomId: canonicalRoom })
+        }
+      }
+      return { peers: peers.filter((peer) => sameMeetingGroup(canonicalRoom, userId, peer.userId)).map(({ userId, userName }) => ({ userId, userName })) }
     })
 
     on("halo-leave", async ({ roomId }: { roomId: string }) => {
       const room = parseHaloRoom(roomId)
       // Cleanup must remain possible after expiry, deletion or ACL revocation.
-      if (!room || !socket.rooms.has(room.roomId)) return
+      if (!room) return
+      leftMeeting(io, socket, room.roomId, userId)
+      if (!socket.rooms.has(room.roomId)) return
       await socket.leave(room.roomId)
       socket.to(room.roomId).emit("halo-user-left", { userId, roomId: room.roomId })
       if (!io.sockets.adapter.rooms.get(room.roomId)?.size) void notifyHaloEnded(room.roomId)
@@ -444,6 +458,7 @@ export function initSocket(httpServer: HttpServer): Server {
       to: string; roomId: string; cameraOn: boolean; screenOn: boolean; muted: boolean
     }) => {
       if ([cameraOn, screenOn, muted].some((value) => typeof value !== "boolean")) return
+      if (screenOn && !sharingAllowed(roomId, userId)) { socket.emit("meeting:stop-sharing", { roomId }); return }
       const targets = await haloSignalTargets(socket, userId, to, roomId)
       if (targets.length) io.to(targets).emit("halo-media-state", { from: userId, roomId, cameraOn, screenOn, muted })
     })
@@ -459,6 +474,7 @@ export function initSocket(httpServer: HttpServer): Server {
     // ─── Disconnect ────────────────────────────────────────────────────
 
     socket.on("disconnecting", () => {
+      leaveAllMeetings(io, socket, userId)
       for (const room of socket.rooms) {
         if (!parseHaloRoom(room)) continue
         socket.to(room).emit("halo-user-left", { userId, roomId: room })

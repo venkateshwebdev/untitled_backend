@@ -1,3 +1,4 @@
+import { getAccessibleChannel, getAccessibleConversation } from "../utils/conversationAccess.js"
 import { resolveMessageMentions, messagePreview } from "../utils/messageMentions.js"
 import { Request, Response } from "express"
 import { ObjectId } from "mongodb"
@@ -22,40 +23,6 @@ async function assertProjectMembership(projectId: string, userId: string) {
   })
   if (!project) throw ApiError.forbidden("No access to this project")
   return project
-}
-
-async function getAccessibleChannel(
-  channelId: string,
-  userId: string,
-  projectId?: string,
-) {
-  const channel = await channelsCollection().findOne({
-    _id: new ObjectId(channelId),
-    isArchived: false,
-    ...(projectId ? { projectId } : {}),
-  })
-  if (!channel) throw ApiError.notFound("Channel not found")
-
-  await assertProjectMembership(channel.projectId, userId)
-  if (channel.type === "private" && !channel.members?.includes(userId)) {
-    throw ApiError.forbidden("You are not a member of this private channel")
-  }
-  return channel
-}
-
-async function getAccessibleConversation(
-  conversationId: string,
-  userId: string,
-  projectId?: string,
-) {
-  const conversation = await conversationsCollection().findOne({
-    _id: new ObjectId(conversationId),
-    "participants.userId": userId,
-    ...(projectId ? { projectId } : {}),
-  })
-  if (!conversation) throw ApiError.notFound("Conversation not found")
-  await assertProjectMembership(conversation.projectId, userId)
-  return conversation
 }
 
 async function assertMessageScopeAccess(message: any, userId: string) {

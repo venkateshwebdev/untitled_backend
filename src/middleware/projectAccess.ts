@@ -1,5 +1,5 @@
 import type { Request, Response, NextFunction } from "express"
-import { ObjectId, type Document } from "mongodb"
+import { ObjectId, type Document, type ClientSession } from "mongodb"
 import { getDB } from "../config/db.js"
 import { ApiError } from "../utils/apiError.js"
 import { assertProjectWritable } from "../utils/projectPolicy.js"
@@ -16,11 +16,11 @@ export function isResourceId(value: unknown): value is string {
 
 // This module depends on db and pure policy only, never socket or controllers.
 // Reads intentionally remain available after completion/expiry for handover.
-export async function assertActiveProject(projectId: string, userId?: string, write = false) {
+export async function assertActiveProject(projectId: string, userId?: string, write = false, session?: ClientSession) {
   if (!isResourceId(projectId)) throw ApiError.badRequest("Invalid project ID")
   const project = await getDB().collection<ProjectAccessRecord>("projects").findOne({
     _id: new ObjectId(projectId), deletedAt: null,
-  })
+  }, { session })
   if (!project) throw ApiError.notFound("Project not found")
   if (userId !== undefined && !project.members?.some((member: { userId: string }) => member.userId === userId)) {
     throw ApiError.forbidden("No access to this project")
@@ -73,6 +73,10 @@ async function authorizeRequest(req: Request) {
   const id = segments[1]
   const route = id?.toLowerCase()
   const write = !["GET", "HEAD", "OPTIONS"].includes(req.method)
+  // Structured document commands authorize the path resource and project in
+  // their domain transaction. This also permits authorized receipt replay for
+  // a soft-deleted document or an expired project, just as the MCP port does.
+  if (resource === "documents" && segments.length === 3 && segments[2]?.toLowerCase() === "commands" && req.method === "POST") return
   if (resource === "invitations") return // Controller owns invite acceptance and lifecycle.
   if (resource === "projects" && isResourceId(id) && !segments.slice(2).some(Boolean) &&
       ["PATCH", "DELETE"].includes(req.method)) return // Owner-only lifecycle controller.

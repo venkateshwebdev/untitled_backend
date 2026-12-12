@@ -12,12 +12,14 @@ import {
   toggleStar,
   togglePin,
   toggleSaveToLibrary,
+  documentCommand,
 } from "../controllers/document.controller.js"
 import { getCollabState, seedCollab, submitCollabUpdate } from "../controllers/collab.controller.js"
 
 const router = Router()
 
 router.post("/", asyncHandler(createDocument))
+router.post("/:id/commands", asyncHandler(documentCommand))
 router.get("/", asyncHandler(listDocuments))
 router.get("/:id", asyncHandler(getDocument))
 router.patch("/:id", asyncHandler(updateDocument))

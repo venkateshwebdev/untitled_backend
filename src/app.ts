@@ -4,6 +4,7 @@ import { authenticate } from "./middleware/auth.js"
 import { projectAccess } from "./middleware/projectAccess.js"
 import { errorHandler } from "./middleware/errorHandler.js"
 import apiRoutes from "./routes/index.js"
+import { mcpRoutes, mcpBodyErrorHandler } from "./mcp/routes.js"
 
 const app = express()
 
@@ -28,6 +29,7 @@ app.use(cors({
   credentials: true,
 }))
 
+app.use("/api/mcp", express.json({ limit: "64kb" }), mcpBodyErrorHandler)
 app.use(express.json({ limit: "10mb" }))
 app.use(express.urlencoded({ extended: true }))
 
@@ -54,6 +56,7 @@ app.get("/health", (_req, res) => {
   res.json({ status: "ok", timestamp: new Date().toISOString() })
 })
 
+app.use("/api/mcp", authenticate, mcpRoutes)
 app.use("/api/v1", authenticate, projectAccess, apiRoutes)
 
 app.use((_req, res) => {

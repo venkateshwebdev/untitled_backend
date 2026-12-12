@@ -1,10 +1,19 @@
+import { createHash, randomUUID } from "node:crypto"
+import { authorizedDocument, executeDocumentCommand, saveDocumentSnapshot } from "../commands/document.js"
+import { materializeNative } from "../commands/documentContent.js"
+import { publishDocumentResult } from "../commands/documentEffects.js"
+function localIntent(projectId: unknown, type: unknown, clientId: unknown) {
+  const hash = createHash("sha256").update(JSON.stringify([projectId, type, clientId])).digest("hex")
+  return `${hash.slice(0, 8)}-${hash.slice(8, 12)}-5${hash.slice(13, 16)}-8${hash.slice(17, 20)}-${hash.slice(20, 32)}`
+}
 import { Request, Response } from "express"
 import { ObjectId } from "mongodb"
 import { getDB } from "../config/db.js"
 import { ApiError } from "../utils/apiError.js"
 import { ApiResponse } from "../utils/apiResponse.js"
 import { validateObjectId } from "../middleware/validate.js"
-import { processEvent } from "../automation/engine.js"
+import * as Y from "yjs"
+import { stateFor } from "../collab/notebookCollab.js"
 
 function documentsCollection() {
   return getDB().collection("documents")
@@ -37,68 +46,11 @@ async function canAccessDocument(doc: any, userId: string) {
 
 export async function createDocument(req: Request, res: Response) {
   const { projectId, type, name, content, clientId } = req.body
-
-  if (!projectId || !type || !name) {
-    throw ApiError.badRequest("projectId, type, and name are required")
-  }
-
-  if (!["notebook", "design", "workflow"].includes(type)) {
-    throw ApiError.badRequest("type must be notebook, design, or workflow")
-  }
-  await assertProjectMembership(projectId, req.user.id)
-
-  if (clientId) {
-    const existing = await documentsCollection().findOne({
-      clientId,
-      ownerId: req.user.id,
-      deletedAt: null,
-    })
-    if (existing) {
-      return ApiResponse.success(res, { ...existing, _id: existing._id.toString() })
-    }
-  }
-
-  const trimmedName = name.trim()
-  const recentDuplicate = await documentsCollection().findOne({
-    projectId,
-    type,
-    name: trimmedName,
-    ownerId: req.user.id,
-    deletedAt: null,
-    createdAt: { $gte: new Date(Date.now() - 5000).toISOString() },
-  })
-
-  if (recentDuplicate) {
-    return ApiResponse.success(res, { ...recentDuplicate, _id: recentDuplicate._id.toString() })
-  }
-
-  const now = new Date().toISOString()
-
-  const doc: Record<string, unknown> = {
-    projectId,
-    type,
-    name: trimmedName,
-    content: content ?? {},
-    ownerId: req.user.id,
-    ownerName: req.user.name,
-    collaborators: [
-      { userId: req.user.id, name: req.user.name, email: req.user.email, access: "admin" },
-    ],
-    sharing: { visibility: "private" },
-    savedBy: [req.user.id],
-    versions: [
-      { id: new ObjectId().toString(), timestamp: now, userId: req.user.id, userName: req.user.name, action: "created" },
-    ],
-    pinned: false,
-    createdAt: now,
-    updatedAt: now,
-    deletedAt: null,
-  }
-
-  if (clientId) doc.clientId = clientId
-
-  const result = await documentsCollection().insertOne(doc)
-  return ApiResponse.created(res, { ...doc, _id: result.insertedId.toString() })
+  const operationId = req.body.operationId ?? (clientId ? localIntent(projectId, type, clientId) : randomUUID())
+  const result = await executeDocumentCommand({ type: "document.create", projectId, kind: type, name, ...(content !== undefined ? { content } : {}), ...(clientId ? { clientId } : {}), operationId }, req.user)
+  await publishDocumentResult(result, req.user)
+  const doc = await authorizedDocument(result.document!._id, projectId, req.user.id)
+  return ApiResponse.created(res, { ...doc, _id: doc._id.toString(), revision: doc.revision ?? 0 })
 }
 
 export async function getDocument(req: Request, res: Response) {
@@ -112,6 +64,7 @@ export async function getDocument(req: Request, res: Response) {
 
   if (!doc) throw ApiError.notFound("Document not found")
 
+  await authorizedDocument(id, undefined, req.user.id)
   const { isOwner, collab, isPublic, isProjectVisible, allowed } = await canAccessDocument(doc, req.user.id)
   if (!allowed) {
     throw ApiError.forbidden("You do not have access to this document")
@@ -120,13 +73,18 @@ export async function getDocument(req: Request, res: Response) {
   let userAccess: "admin" | "edit" | "view" = "view"
   if (isOwner) {
     userAccess = "admin"
-  } else if (collab) {
-    userAccess = collab.access
-  } else if (isProjectVisible || isPublic) {
-    userAccess = doc.sharing?.generalAccess === "edit" ? "edit" : "view"
+  } else if (collab?.access === "admin") {
+    userAccess = "admin"
+  } else if (collab?.access === "edit" || ((isProjectVisible || isPublic) && doc.sharing?.generalAccess === "edit")) {
+    userAccess = "edit"
   }
 
-  return ApiResponse.success(res, { ...doc, _id: doc._id.toString(), userAccess })
+  if (doc.collab?.enabled) {
+    const live = await stateFor(id, undefined, doc.type)
+    if (!live) throw ApiError.conflict("Live document state is unavailable")
+    if (live) { const shared = new Y.Doc(); Y.applyUpdate(shared, live.update); doc.content = materializeNative(shared, doc.type); shared.destroy() }
+  }
+  return ApiResponse.success(res, { ...doc, _id: doc._id.toString(), userAccess, revision: doc.revision ?? 0 })
 }
 
 export async function listDocuments(req: Request, res: Response) {
@@ -136,6 +94,7 @@ export async function listDocuments(req: Request, res: Response) {
 
   if (!projectId) throw ApiError.badRequest("projectId is required")
 
+  await assertProjectMembership(projectId, req.user.id)
   let filter: Record<string, unknown>
 
   if (tab === "saved") {
@@ -154,11 +113,12 @@ export async function listDocuments(req: Request, res: Response) {
       $or: [
         { ownerId: req.user.id },
         { "collaborators.userId": req.user.id },
-        { savedBy: req.user.id },
+        { "sharing.visibility": { $in: ["project", "public"] } },
       ],
     }
   }
 
+  filter = { $and: [filter, { $or: [{ ownerId: req.user.id }, { "collaborators.userId": req.user.id }, { "sharing.visibility": { $in: ["project", "public"] } }] }] }
   if (type) filter.type = type
 
   const docs = await documentsCollection()
@@ -172,238 +132,51 @@ export async function listDocuments(req: Request, res: Response) {
   const data = docs.map((d) => ({
     ...d,
     _id: d._id.toString(),
+    revision: d.revision ?? 0,
     isSavedByMe: d.ownerId === userId || (d.savedBy ?? []).includes(userId),
   }))
   return ApiResponse.success(res, { data })
 }
 
 export async function updateDocument(req: Request, res: Response) {
-  const { id } = req.params
-  validateObjectId(id, "document ID")
-
-  const doc = await documentsCollection().findOne({
-    _id: new ObjectId(id),
-    deletedAt: null,
-  })
-
-  if (!doc) throw ApiError.notFound("Document not found")
-
-  const isOwner = doc.ownerId === req.user.id
-  const collab = (doc.collaborators ?? []).find((c: any) => c.userId === req.user.id)
-  const projectMember = doc.sharing?.visibility === "project"
-    ? !!(await getDB().collection("projects").findOne({
-        _id: new ObjectId(doc.projectId),
-        deletedAt: null,
-        "members.userId": req.user.id,
-      }))
-    : false
-  const projectGeneralEdit =
-    doc.sharing?.generalAccess === "edit" &&
-    doc.sharing?.visibility === "project" &&
-    projectMember
-  const publicGeneralEdit =
-    doc.sharing?.generalAccess === "edit" &&
-    doc.sharing?.visibility === "public"
-  const hasEditAccess =
-    isOwner ||
-    collab?.access === "edit" ||
-    collab?.access === "admin" ||
-    projectGeneralEdit ||
-    publicGeneralEdit
-
-  if (!hasEditAccess) {
-    throw ApiError.forbidden("You do not have edit access to this document")
-  }
-
-  const { name, content, snapshotSeq } = req.body
-  const now = new Date().toISOString()
-  const updates: Record<string, unknown> = { updatedAt: now }
-
-  if (name !== undefined) updates.name = name.trim()
-  // Live-edited notebooks keep their content in the collaboration log; `content`
-  // is a derived snapshot for previews and export. Only a snapshot at least as
-  // new as the stored one may replace it, and outdated tabs (no snapshotSeq) are refused.
-  let snapshotFilter: Record<string, unknown> = {}
-  if (content !== undefined && doc.collab?.enabled) {
-    if (!Number.isSafeInteger(snapshotSeq) || snapshotSeq < 0) {
-      throw ApiError.conflict("This notebook now uses live editing. Refresh the page to keep editing.")
-    }
-    updates.content = content
-    updates["collab.snapshotSeq"] = snapshotSeq
-    snapshotFilter = { $or: [{ "collab.snapshotSeq": { $exists: false } }, { "collab.snapshotSeq": { $lte: snapshotSeq } }] }
-  } else if (content !== undefined) updates.content = content
-
-  const versionEntry = {
-    id: new ObjectId().toString(),
-    timestamp: now,
-    userId: req.user.id,
-    userName: req.user.name,
-    action: "edited",
-  }
-
-  const result = await documentsCollection().updateOne(
-    { _id: new ObjectId(id), ...snapshotFilter },
-    {
-      $set: updates,
-      $push: { versions: { $each: [versionEntry], $slice: -50 } } as any,
-      $addToSet: { savedBy: req.user.id } as any,
-    },
-  )
-  // An older snapshot than the stored one is simply not applied.
-  if (!result.matchedCount && name !== undefined) {
-    await documentsCollection().updateOne({ _id: new ObjectId(id) }, { $set: { name: updates.name, updatedAt: now } })
-  }
-
-  return ApiResponse.success(res, { success: true, versionId: versionEntry.id, updatedAt: now, applied: result.matchedCount > 0 })
+  validateObjectId(req.params.id, "document ID")
+  const doc = await authorizedDocument(req.params.id, undefined, req.user.id, "write")
+  const { name, content, snapshotSeq, operationId = randomUUID(), revision = doc.revision ?? 0 } = req.body
+  if (content !== undefined && doc.collab?.enabled && (!Number.isSafeInteger(snapshotSeq) || snapshotSeq < 0)) throw ApiError.conflict("This file now uses live editing. Refresh the page to keep editing.")
+  let result: Awaited<ReturnType<typeof executeDocumentCommand>> | undefined
+  if (content !== undefined && !doc.collab?.enabled) result = await executeDocumentCommand({ type: "document.replace-content", projectId: doc.projectId, id: req.params.id, revision, operationId, content, ...(name !== undefined ? { name } : {}) }, req.user)
+  else if (name !== undefined) result = await executeDocumentCommand({ type: "document.rename", projectId: doc.projectId, id: req.params.id, revision, operationId, name }, req.user)
+  if (result) await publishDocumentResult(result, req.user)
+  const snapshot = content !== undefined && doc.collab?.enabled ? await saveDocumentSnapshot(req.params.id, req.user, content, snapshotSeq) : null
+  return ApiResponse.success(res, { success: true, applied: snapshot?.applied ?? true, updatedAt: snapshot?.updatedAt ?? result?.document?.updatedAt ?? doc.updatedAt, revision: result?.document?.revision ?? doc.revision ?? 0, versionId: result?.versionId })
 }
 
 export async function updateSharing(req: Request, res: Response) {
-  const { id } = req.params
-  validateObjectId(id, "document ID")
-
-  const doc = await documentsCollection().findOne({
-    _id: new ObjectId(id),
-    deletedAt: null,
-  })
-
-  if (!doc) throw ApiError.notFound("Document not found")
-
-  const isOwner = doc.ownerId === req.user.id
-  const collab = (doc.collaborators ?? []).find((c: any) => c.userId === req.user.id)
-  const hasAdminAccess = isOwner || collab?.access === "admin"
-
-  if (!hasAdminAccess) {
-    throw ApiError.forbidden("You do not have permission to manage sharing for this document")
-  }
-
-  const { visibility, collaborators, addToCollab, generalAccess } = req.body
-  const now = new Date().toISOString()
-  const updates: Record<string, unknown> = { updatedAt: now }
-
-  if (visibility) updates["sharing.visibility"] = visibility
-  if (typeof addToCollab === "boolean") updates["sharing.addToCollab"] = addToCollab
-  if (generalAccess === "view" || generalAccess === "edit") updates["sharing.generalAccess"] = generalAccess
-
-  // When switching to private, force generalAccess to view
-  if (visibility === "private") {
-    updates["sharing.generalAccess"] = "view"
-  }
-
-  const ownerEntry = (doc.collaborators ?? []).find((c: any) => c.userId === doc.ownerId)
-  const ownerCollab = ownerEntry ?? {
-    userId: doc.ownerId,
-    name: doc.ownerName ?? "Owner",
-    email: "",
-    access: "admin",
-  }
-
-  if (collaborators && Array.isArray(collaborators)) {
-    const merged = [ownerCollab, ...collaborators.filter((c: any) => c.userId !== doc.ownerId)]
-    updates.collaborators = merged
-  } else if (visibility === "project" || visibility === "public") {
-    // When switching to project/public, reset collaborators to just the owner
-    // so previously added private collaborators don't linger
-    updates.collaborators = [ownerCollab]
-  }
-
-  // When switching to private, clean savedBy to only include allowed users
-  if (visibility === "private") {
-    const finalCollabs: any[] = (updates.collaborators as any[]) ?? doc.collaborators ?? []
-    const allowedUserIds = new Set(finalCollabs.map((c: any) => c.userId))
-    const currentSavedBy: string[] = doc.savedBy ?? []
-    updates.savedBy = currentSavedBy.filter((uid: string) => allowedUserIds.has(uid))
-  }
-
-  await documentsCollection().updateOne(
-    { _id: new ObjectId(id) },
-    { $set: updates },
-  )
-
-  const versionEntry = {
-    id: new ObjectId().toString(),
-    timestamp: now,
-    userId: req.user.id,
-    userName: req.user.name,
-    action: "shared",
-  }
-
-  await documentsCollection().updateOne(
-    { _id: new ObjectId(id) },
-    { $push: { versions: { $each: [versionEntry], $slice: -50 } } as any },
-  )
-
-  try {
-    const { getIO } = await import("../config/socket.js")
-    const io = getIO()
-    const updatedDoc = await documentsCollection().findOne({ _id: new ObjectId(id) })
-    if (updatedDoc) {
-      const docType = updatedDoc.type || "design"
-      const room = `doc:${docType}:${id}`
-
-      const allowedUserIds = new Set<string>()
-      allowedUserIds.add(updatedDoc.ownerId)
-      for (const c of updatedDoc.collaborators ?? []) {
-        allowedUserIds.add((c as any).userId)
-      }
-
-      io.to(room).emit("document-sharing-changed", {
-        docType,
-        docId: id,
-        sharing: updatedDoc.sharing,
-        allowedUserIds: [...allowedUserIds],
-        visibility: updatedDoc.sharing?.visibility,
-      })
-
-      if (updatedDoc.sharing?.visibility === "private") {
-        const roomSockets = io.sockets.adapter.rooms.get(room)
-        if (roomSockets) {
-          for (const socketId of roomSockets) {
-            const s = io.sockets.sockets.get(socketId)
-            if (!s) continue
-            const uid = s.handshake.auth.userId as string
-            if (uid && !allowedUserIds.has(uid)) {
-              s.leave(room)
-              s.emit("document-access-revoked", { docType, docId: id })
-            }
-          }
-        }
-      }
-    }
-  } catch (err) {
-    console.error("[updateSharing] Failed to emit socket events:", err)
-  }
-
-  if (visibility && visibility !== "private" && doc.sharing?.visibility === "private") {
-    processEvent({
-      type: "document-shared",
-      projectId: doc.projectId,
-      data: { document: { name: doc.name, type: doc.type, id } },
-      userId: req.user.id,
-      userName: req.user.name,
-    }).catch((err) => console.error("[automation] document-shared error:", err))
-  }
-
-  return ApiResponse.success(res, { success: true })
+  const doc = await authorizedDocument(req.params.id, undefined, req.user.id, "admin")
+  const { visibility, generalAccess, addToCollab, collaborators, operationId = randomUUID(), revision = doc.revision ?? 0 } = req.body
+  const result = await executeDocumentCommand({ type: "document.sharing", projectId: doc.projectId, id: req.params.id, operationId, revision,
+    ...(visibility !== undefined ? { visibility } : {}), ...(generalAccess !== undefined ? { generalAccess } : {}), ...(addToCollab !== undefined ? { addToCollab } : {}),
+    ...(collaborators !== undefined ? { collaborators: Array.isArray(collaborators) ? collaborators.map(({ userId, access }: { userId: unknown; access: unknown }) => ({ userId, access })) : collaborators } : {}),
+  }, req.user)
+  await publishDocumentResult(result, req.user)
+  return ApiResponse.success(res, { success: true, revision: result.document?.revision })
 }
 
 export async function deleteDocument(req: Request, res: Response) {
-  const { id } = req.params
-  validateObjectId(id, "document ID")
-
-  const doc = await documentsCollection().findOne({
-    _id: new ObjectId(id),
-    ownerId: req.user.id,
-    deletedAt: null,
-  })
-
-  if (!doc) throw ApiError.notFound("Document not found or not owner")
-
-  await documentsCollection().updateOne(
-    { _id: new ObjectId(id) },
-    { $set: { deletedAt: new Date().toISOString() } },
-  )
-
+  const doc = await authorizedDocument(req.params.id, undefined, req.user.id, "read", undefined, true)
+  const result = await executeDocumentCommand({ type: "document.delete", projectId: doc.projectId, id: req.params.id, revision: req.body?.revision ?? doc.revision ?? 0, operationId: req.body?.operationId ?? randomUUID() }, req.user)
+  await publishDocumentResult(result, req.user)
   return ApiResponse.success(res, { success: true })
+}
+
+/** Structured editor/MCP commands also have a normal authenticated REST port. */
+export async function documentCommand(req: Request, res: Response) {
+  if (typeof req.body?.command?.id !== "string") throw ApiError.badRequest("A document command is required")
+  if (req.body.command.id.toLowerCase() !== req.params.id.toLowerCase()) throw ApiError.badRequest("Command document does not match the URL")
+  const result = await executeDocumentCommand(req.body.command, req.user)
+  await publishDocumentResult(result, req.user)
+  const { broadcast: _broadcast, ...response } = result as typeof result & { broadcast?: unknown }
+  return ApiResponse.success(res, response)
 }
 
 export async function getVersions(req: Request, res: Response) {
@@ -417,6 +190,7 @@ export async function getVersions(req: Request, res: Response) {
 
   if (!doc) throw ApiError.notFound("Document not found")
 
+  await authorizedDocument(id, undefined, req.user.id)
   const access = await canAccessDocument(doc, req.user.id)
   if (!access.allowed) {
     throw ApiError.forbidden("You do not have access to this document")
@@ -460,97 +234,14 @@ export async function requestAccess(req: Request, res: Response) {
   return ApiResponse.success(res, { success: true })
 }
 
-export async function toggleStar(req: Request, res: Response) {
-  const { id } = req.params
-  validateObjectId(id, "document ID")
-
-  const doc = await documentsCollection().findOne({
-    _id: new ObjectId(id),
-    deletedAt: null,
-  })
-
-  if (!doc) throw ApiError.notFound("Document not found")
-  const access = await canAccessDocument(doc, req.user.id)
-  if (!access.allowed) {
-    throw ApiError.forbidden("You do not have access to this document")
-  }
-
-  const starredBy: string[] = doc.starredBy ?? []
-  const isStarred = starredBy.includes(req.user.id)
-
-  if (isStarred) {
-    await documentsCollection().updateOne(
-      { _id: new ObjectId(id) },
-      { $pull: { starredBy: req.user.id } as any },
-    )
-  } else {
-    await documentsCollection().updateOne(
-      { _id: new ObjectId(id) },
-      { $addToSet: { starredBy: req.user.id } as any },
-    )
-  }
-
-  return ApiResponse.success(res, { starred: !isStarred })
+async function personalSetting(req: Request, res: Response, type: "document.star" | "document.save" | "document.pin") {
+  const doc = await authorizedDocument(req.params.id, undefined, req.user.id)
+  const field = type === "document.star" ? "starred" : type === "document.save" ? "saved" : "pinned"
+  const current = type === "document.star" ? (doc.starredBy ?? []).includes(req.user.id) : type === "document.save" ? (doc.savedBy ?? []).includes(req.user.id) : !!doc.pinned
+  const result = await executeDocumentCommand({ type, projectId: doc.projectId, id: req.params.id, operationId: req.body?.operationId ?? randomUUID(), [field]: req.body?.[field] ?? !current, ...(type === "document.pin" ? { revision: req.body?.revision ?? doc.revision ?? 0 } : {}) }, req.user)
+  await publishDocumentResult(result, req.user)
+  return ApiResponse.success(res, { [field]: type === "document.star" ? result.document?.starred : type === "document.save" ? result.document?.isSavedByMe : result.document?.pinned, revision: result.document?.revision })
 }
-
-export async function togglePin(req: Request, res: Response) {
-  const { id } = req.params
-  validateObjectId(id, "document ID")
-
-  const doc = await documentsCollection().findOne({
-    _id: new ObjectId(id),
-    deletedAt: null,
-  })
-
-  if (!doc) throw ApiError.notFound("Document not found")
-  const isOwner = doc.ownerId === req.user.id
-  const hasAdminCollab = (doc.collaborators ?? []).some(
-    (c: any) => c.userId === req.user.id && c.access === "admin",
-  )
-  if (!isOwner && !hasAdminCollab) {
-    throw ApiError.forbidden("Document not found or no admin access")
-  }
-
-  const pinned = !doc.pinned
-
-  await documentsCollection().updateOne(
-    { _id: new ObjectId(id) },
-    { $set: { pinned, updatedAt: new Date().toISOString() } },
-  )
-
-  return ApiResponse.success(res, { pinned })
-}
-
-export async function toggleSaveToLibrary(req: Request, res: Response) {
-  const { id } = req.params
-  validateObjectId(id, "document ID")
-
-  const doc = await documentsCollection().findOne({
-    _id: new ObjectId(id),
-    deletedAt: null,
-  })
-
-  if (!doc) throw ApiError.notFound("Document not found")
-
-  const access = await canAccessDocument(doc, req.user.id)
-  if (!access.allowed) {
-    throw ApiError.forbidden("You do not have access to this document")
-  }
-
-  const savedBy: string[] = doc.savedBy ?? []
-  const alreadySaved = savedBy.includes(req.user.id)
-
-  if (alreadySaved) {
-    await documentsCollection().updateOne(
-      { _id: new ObjectId(id) },
-      { $pull: { savedBy: req.user.id } as any },
-    )
-  } else {
-    await documentsCollection().updateOne(
-      { _id: new ObjectId(id) },
-      { $addToSet: { savedBy: req.user.id } as any },
-    )
-  }
-
-  return ApiResponse.success(res, { saved: !alreadySaved })
-}
+export const toggleStar = (req: Request, res: Response) => personalSetting(req, res, "document.star")
+export const togglePin = (req: Request, res: Response) => personalSetting(req, res, "document.pin")
+export const toggleSaveToLibrary = (req: Request, res: Response) => personalSetting(req, res, "document.save")

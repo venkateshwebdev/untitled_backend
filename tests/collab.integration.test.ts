@@ -298,9 +298,57 @@ test("outdated tabs cannot overwrite a live task description's snapshot", async 
   }
   await assert.rejects(call({ description: [{ type: "paragraph" }], title: "Ignored" }), { statusCode: 409 })
   await call({ description: ["new"], descriptionSeq: 5 })
+  const taskReceipts = await getDB().collection("command_receipts").countDocuments({ "result.task._id": taskId })
+  assert.equal(taskReceipts, 0, "derived saves do not retain full command receipts on every pause")
   const stale = await call({ description: ["old"], descriptionSeq: 3, title: "Renamed" })
   assert.deepEqual(stale.description, ["new"], "the response reports the stored snapshot")
   const task = (await getDB().collection("tasks").findOne({ _id: new ObjectId(taskId) }))!
   assert.deepEqual([task.description, task.title, task.descriptionCollab.snapshotSeq], [["new"], "Renamed", 5])
   assert.equal(task.activity.filter((entry: { field: string }) => entry.field === "description").length, 1)
+})
+
+for (const kind of ["design", "workflow"] as const) test(`${kind} uses the existing durable collaboration log and survives concurrent edits and restart`, async () => {
+  const { seedScene, applySceneChange, materializeScene } = await import("../src/collab/scene.js")
+  const { getDocument } = await import("../src/controllers/document.controller.js")
+  const documentId = await notebook({ type: kind, content: {} })
+  const key = kind === "design" ? "elements" : "nodes"
+  assert.equal((await collab.seedDocument({ kind, documentId, update: seedScene(kind, { [key]: [] }), userId: "ana", schemaVersion: 1 })).status, "seeded")
+  const state = (await collab.stateFor(documentId, undefined, kind))!
+  const a = new Y.Doc(), b = new Y.Doc()
+  Y.applyUpdate(a, state.update); Y.applyUpdate(b, state.update)
+  applySceneChange(a, { [key]: [{ id: "alice-item", x: 10 }] }, materializeScene(a, kind))
+  applySceneChange(b, { [key]: [{ id: "bob-item", x: 20 }] }, materializeScene(b, kind))
+  for (const doc of [a, b]) assert.equal((await collab.submitUpdate({ kind, documentId, operationId: randomUUID(), userId: "ana", schemaVersion: 1, update: Y.encodeStateAsUpdate(doc, state.stateVector) })).status, "accepted")
+  collab.resetCollabCache()
+  const reopened = new Y.Doc(); Y.applyUpdate(reopened, (await collab.stateFor(documentId, undefined, kind))!.update)
+  assert.deepEqual(new Set(materializeScene(reopened, kind)[key as "elements"]!.map((item) => item.id)), new Set(["alice-item", "bob-item"]))
+  let payload: any
+  await getDocument({ params: { id: documentId }, user: { id: "ben" } } as unknown as Request, { status() { return this }, json(body: unknown) { payload = body; return this } } as unknown as Response)
+  assert.equal(payload.content[key].length, 2)
+  for (const doc of [a, b, reopened]) doc.destroy()
+})
+
+test("presence packets identify the authenticated actor and cannot move another tab's cursor", async () => {
+  const encoding = await import("lib0/encoding")
+  const decoding = await import("lib0/decoding")
+  const { documentId } = await seeded()
+  const ben = connect("ben")
+  await ben.call("collab:join", { documentId, schemaVersion: 1, awarenessClientId: 7 })
+  const seq = (await collab.stateFor(documentId))!.seq
+  const packet = (id: number) => {
+    const output = encoding.createEncoder()
+    encoding.writeVarUint(output, 1); encoding.writeVarUint(output, id); encoding.writeVarUint(output, 1)
+    encoding.writeVarString(output, JSON.stringify({ user: { id: "ana", name: "Ana", color: "#2563eb" }, presence: { pointer: { x: 10, y: 20 } } }))
+    return encoding.toUint8Array(output)
+  }
+  assert.equal((await ben.call("collab:awareness", { documentId, update: packet(7) })).status, "ok")
+  const sent = ben.sent.filter((message) => message.event === "collab:awareness").at(-1)!
+  const input = decoding.createDecoder(sent.data.update)
+  decoding.readVarUint(input); decoding.readVarUint(input); decoding.readVarUint(input)
+  const state = JSON.parse(decoding.readVarString(input))
+  assert.equal(state.user.id, "ben"); assert.equal(state.user.name, "ben")
+  const forwarded = ben.sent.length
+  assert.equal((await ben.call("collab:awareness", { documentId, update: packet(8) })).status, "ignored")
+  assert.equal(ben.sent.length, forwarded)
+  assert.equal((await collab.stateFor(documentId))!.seq, seq)
 })

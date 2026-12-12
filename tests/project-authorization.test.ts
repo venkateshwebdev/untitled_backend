@@ -398,7 +398,7 @@ test("Halo invites filter spoofed project-wide recipients to the exact private c
   seedResource("conversations", { participants: ["u", "peer", "outsider", "viewer"].map((userId) => ({ userId })) })
   const emitted: { room: unknown; event: string; data: any }[] = []
   const emitMock = mock.method(io, "to", ((room: unknown) => ({
-    emit: (event: string, data: any) => emitted.push({ room, event, data }),
+    emit: (event: string, data: any) => event === "halo-incoming-call" && emitted.push({ room, event, data }),
   })) as any)
   t.after(() => emitMock.mock.restore())
   const s = socket()
@@ -434,7 +434,7 @@ test("Halo signaling only reaches sockets sharing the canonical room and recheck
   const conversation = seedResource("conversations", { participants: [{ userId: "u" }, { userId: "peer" }] })
   const emitted: { room: unknown; event: string; data: any }[] = []
   const emitMock = mock.method(io, "to", ((room: unknown) => ({
-    emit: (event: string, data: any) => emitted.push({ room, event, data }),
+    emit: (event: string, data: any) => ["halo-offer", "halo-answer", "halo-ice-candidate"].includes(event) && emitted.push({ room, event, data }),
   })) as any)
   t.after(() => emitMock.mock.restore())
   const peer = socket("peer")
